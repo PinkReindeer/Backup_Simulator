@@ -4,9 +4,8 @@ using PgVault.Core.Models;
 
 namespace PgVault.Core.Services;
 
-public partial class DataSimulatorService(WalArchiveService? walArchiveService = null)
+public partial class DataSimulatorService
 {
-    private readonly WalArchiveService _walArchiveService = walArchiveService ?? new WalArchiveService();
 
     private static readonly string[] CustomerNames =
     [
@@ -92,7 +91,7 @@ public partial class DataSimulatorService(WalArchiveService? walArchiveService =
         await conn.OpenAsync(ct);
 
         const string createTableSql = """
-            CREATE TABLE IF NOT EXISTS simulated_orders (
+            CREATE TABLE IF NOT EXISTS public.simulated_orders (
                 id SERIAL PRIMARY KEY,
                 order_ref VARCHAR(64) NOT NULL,
                 customer_name VARCHAR(120) NOT NULL,
@@ -130,7 +129,7 @@ public partial class DataSimulatorService(WalArchiveService? walArchiveService =
             await using var tx = await conn.BeginTransactionAsync(ct);
             await using var cmd = new NpgsqlCommand(
                 """
-                INSERT INTO simulated_orders (order_ref, customer_name, amount, status)
+                INSERT INTO public.simulated_orders (order_ref, customer_name, amount, status)
                 VALUES (@order_ref, @customer_name, @amount, @status);
                 """,
                 conn,
@@ -184,7 +183,7 @@ public partial class DataSimulatorService(WalArchiveService? walArchiveService =
         await using var conn = new NpgsqlConnection(connectionString);
         await conn.OpenAsync(ct);
 
-        await using var cmd = new NpgsqlCommand("DROP TABLE IF EXISTS simulated_orders;", conn);
+        await using var cmd = new NpgsqlCommand("DROP TABLE IF EXISTS public.simulated_orders;", conn);
         await cmd.ExecuteNonQueryAsync(ct);
     }
 

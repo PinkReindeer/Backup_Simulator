@@ -33,49 +33,6 @@ public static class FileSystemHelper
         return total;
     }
 
-    public static long GetPathSizeBytes(string path)
-    {
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            return 0;
-        }
-
-        if (File.Exists(path))
-        {
-            return new FileInfo(path).Length;
-        }
-
-        if (Directory.Exists(path))
-        {
-            return GetDirectorySizeBytes(path);
-        }
-
-        return 0;
-    }
-
-    public static string CopyWalSegment(string sourceWalFile, string walArchiveDir)
-    {
-        if (string.IsNullOrWhiteSpace(sourceWalFile))
-        {
-            throw new ArgumentException("Source WAL file path cannot be empty.", nameof(sourceWalFile));
-        }
-
-        if (!File.Exists(sourceWalFile))
-        {
-            throw new FileNotFoundException("Source WAL segment file not found.", sourceWalFile);
-        }
-
-        if (string.IsNullOrWhiteSpace(walArchiveDir))
-        {
-            throw new ArgumentException("WAL archive directory cannot be empty.", nameof(walArchiveDir));
-        }
-
-        Directory.CreateDirectory(walArchiveDir);
-        var destinationPath = Path.Combine(walArchiveDir, Path.GetFileName(sourceWalFile));
-        File.Copy(sourceWalFile, destinationPath, overwrite: true);
-        return destinationPath;
-    }
-
     public static async Task ExtractTarGzAsync(
         string tarGzPath,
         string destinationDirectory,
