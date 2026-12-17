@@ -11,18 +11,14 @@ public class WindowsServiceManager(string serviceName = "postgresql-x64-16") : I
         ? "postgresql-x64-16"
         : serviceName;
 
-    public bool IsCurrentProcessElevated()
+    public static bool IsProcessElevated()
     {
         using var identity = WindowsIdentity.GetCurrent();
         var principal = new WindowsPrincipal(identity);
         return principal.IsInRole(WindowsBuiltInRole.Administrator);
     }
 
-    public ServiceControllerStatus GetStatus()
-    {
-        using var sc = new ServiceController(ServiceName);
-        return sc.Status;
-    }
+    public bool IsCurrentProcessElevated() => IsProcessElevated();
 
     public void StopService(TimeSpan? timeout = null)
     {

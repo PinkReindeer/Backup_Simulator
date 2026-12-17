@@ -2,40 +2,28 @@ using System.Diagnostics;
 
 namespace PgVault.Core.Services;
 
-public class PostgresCliService(string pgBinPath) : IPostgresCliService
+public class PostgresCliService(string pgBinPath)
 {
     private readonly string _pgBinPath = pgBinPath ?? string.Empty;
 
-    public static string BuildPhysicalFullBackupArguments(
+    public static string[] BuildPhysicalFullBackupArguments(
         string host,
         int port,
         string user,
         string outputDir)
     {
-        string normalizedOutputDir = NormalizeQuotedPathArgument(outputDir);
-        return $"-h {host} -p {port} -U {user} -D \"{normalizedOutputDir}\" -F tar -z -P -v -X fetch";
-    }
-
-    private static string NormalizeQuotedPathArgument(string path)
-    {
-        string trimmed = (path ?? string.Empty).Trim();
-        while (trimmed.Length > 0)
-        {
-            string next = Path.TrimEndingDirectorySeparator(trimmed);
-            if (next == trimmed)
-            {
-                break;
-            }
-
-            trimmed = next;
-        }
-
-        if (trimmed.EndsWith('\\'))
-        {
-            trimmed += '\\';
-        }
-
-        return trimmed;
+        return
+        [
+            "-h", host ?? string.Empty,
+            "-p", port.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "-U", user ?? string.Empty,
+            "-D", (outputDir ?? string.Empty).Trim(),
+            "-F", "tar",
+            "-z",
+            "-P",
+            "-v",
+            "-X", "fetch"
+        ];
     }
 
     public async Task<bool> RunPhysicalFullBackupAsync(
@@ -57,32 +45,30 @@ public class PostgresCliService(string pgBinPath) : IPostgresCliService
         }
 
         Directory.CreateDirectory(outputDir);
-        string args = BuildPhysicalFullBackupArguments(host, port, user, outputDir);
+        string[] args = BuildPhysicalFullBackupArguments(host, port, user, outputDir);
         return await ExecuteProcessAsync(exe, args, password, onLog, ct);
     }
 
     private static async Task<bool> ExecuteProcessAsync(
         string fileName,
-        string arguments,
+        IReadOnlyList<string> arguments,
         string password,
         Action<string> onLog,
         CancellationToken ct)
     {
-        if (!File.Exists(fileName))
-        {
-            onLog($"[ERROR] PostgreSQL executable not found: '{fileName}'.");
-            return false;
-        }
-
         var startInfo = new ProcessStartInfo
         {
             FileName = fileName,
-            Arguments = arguments,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
             CreateNoWindow = true
         };
+        foreach (string arg in arguments)
+        {
+            startInfo.ArgumentList.Add(arg);
+        }
+
         startInfo.Environment["PGPASSWORD"] = password ?? string.Empty;
 
         using var process = new Process { StartInfo = startInfo };
@@ -101,7 +87,8 @@ public class PostgresCliService(string pgBinPath) : IPostgresCliService
             }
         };
 
-        onLog($"> Executing: {Path.GetFileName(fileName)} {arguments}");
+        string displayArgs = string.Join(' ', arguments.Select(a => a.Contains(' ') ? $"\"{a}\"" : a));
+        onLog($"> Executing: {Path.GetFileName(fileName)} {displayArgs}");
 
         if (!process.Start())
         {

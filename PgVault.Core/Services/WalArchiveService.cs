@@ -3,7 +3,7 @@ using PgVault.Core.Models;
 
 namespace PgVault.Core.Services;
 
-public class WalArchiveService
+public static class WalArchiveService
 {
     public static async Task<WalStatusInfo> GetWalSettingsAsync(
         string connectionString,
@@ -52,21 +52,6 @@ public class WalArchiveService
         await using var cmd = new NpgsqlCommand("SELECT pg_walfile_name(pg_switch_wal());", conn);
         var walFileName = (string?)await cmd.ExecuteScalarAsync(ct);
         return walFileName ?? string.Empty;
-    }
-
-    public static IReadOnlyList<string> ListArchivedWalFiles(string walArchiveDir)
-    {
-        if (string.IsNullOrWhiteSpace(walArchiveDir) || !Directory.Exists(walArchiveDir))
-        {
-            return [];
-        }
-
-        return [.. Directory
-            .EnumerateFiles(walArchiveDir, "*", SearchOption.TopDirectoryOnly)
-            .Select(Path.GetFileName)
-            .Where(name => !string.IsNullOrEmpty(name))
-            .Select(name => name!)
-            .OrderBy(name => name, StringComparer.Ordinal)];
     }
 
     public static long GetArchivedWalSegmentSize(string walArchiveDir, string walSegmentName)

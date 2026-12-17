@@ -4,6 +4,7 @@ using System.Globalization;
 using PgVault.Core.Helpers;
 using PgVault.Core.Models;
 using PgVault.Core.Services;
+using PgVault.WinForms.UI;
 
 namespace PgVault.WinForms.Forms;
 
@@ -11,31 +12,21 @@ public partial class MainForm : Form
 {
     public const string IncrementalSentinelText = "(None — use latest / manual time)";
 
-    private readonly WalArchiveService _walArchiveService = new();
-    private readonly DataSimulatorService _dataSimulatorService;
-    private readonly IWindowsServiceManager _serviceManager = new WindowsServiceManager();
+    private readonly DataSimulatorService _dataSimulatorService = new();
+    private readonly BackupService _backupService = new();
     private readonly CancellationTokenSource _lifetimeCts = new();
 
     private JsonMetadataService? _metadataService;
     private string _loadedBackupRoot = string.Empty;
+    private string _detectedPgLabel = "PostgreSQL 16";
     private bool _isBusy;
 
     public MainForm()
     {
-        _dataSimulatorService = new DataSimulatorService(_walArchiveService);
         InitializeComponent();
         WireEventHandlers();
         InitializeStaticState();
     }
-
-    // Public accessors for smoke testing and automation
-    public TabControl MainTabControl => tabControlMain;
-    public RichTextBox ConsoleLogBox => rtbConsole;
-    public DataGridView BackupHistoryGrid => dgvBackupHistory;
-    public ComboBox FullBackupsCombo => cmbFullBackups;
-    public ComboBox IncrementalWalCombo => cmbIncrementalWal;
-    public TextBox BackupRootTextBox => txtBackupRoot;
-    public Label ElevationStatusLabel => lblElevationStatus;
 
     public void AppendLog(string message)
     {
@@ -78,13 +69,10 @@ public partial class MainForm : Form
             PgBinPath = txtPgBinPath.Text.Trim(),
             PgDataPath = txtPgDataPath.Text.Trim(),
             BackupStorageRoot = txtBackupRoot.Text.Trim(),
-            ServiceName = "postgresql-x64-16"
+            ServiceName = string.IsNullOrWhiteSpace(txtServiceName.Text)
+                ? "postgresql-x64-16"
+                : txtServiceName.Text.Trim()
         };
-    }
-
-    public void RefreshBackupHistory()
-    {
-        RefreshHistoryAndWizardDropdowns(createRootIfMissing: false);
     }
 
     protected override void OnLoad(EventArgs e)
@@ -97,6 +85,18 @@ public partial class MainForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        if (_isBusy)
+        {
+            MessageBox.Show(
+                this,
+                "An operation is currently running. Please wait until it finishes before closing PgVault Simulator.",
+                "Operation In Progress",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            e.Cancel = true;
+            return;
+        }
+
         if (!_lifetimeCts.IsCancellationRequested)
         {
             _lifetimeCts.Cancel();
@@ -115,11 +115,49 @@ public partial class MainForm : Form
         cmbIncrementalWal.Items.Clear();
         cmbIncrementalWal.Items.Add(new BackupComboItem(null, IncrementalSentinelText));
         cmbIncrementalWal.SelectedIndex = 0;
+        SelectSection(0);
         UpdateElevationStatus();
+        UpdateFooterDatabaseLabel();
+    }
+
+    private void SelectSection(int index)
+    {
+        pnlViewConnection.Visible = index == 0;
+        pnlViewTraffic.Visible = index == 1;
+        pnlViewBackup.Visible = index == 2;
+        pnlViewRecovery.Visible = index == 3;
+
+        btnNavConnection.IsActive = index == 0;
+        btnNavTraffic.IsActive = index == 1;
+        btnNavBackup.IsActive = index == 2;
+        btnNavRecovery.IsActive = index == 3;
+
+        (iconPageHeader.IconKind, lblPageTitle.Text, lblPageSubtitle.Text) = index switch
+        {
+            1 => (UiIconKind.Play, "Live Traffic Simulator", "Generate transaction workload, monitor live database telemetry, and test disaster scenarios."),
+            2 => (UiIconKind.Database, "Backup & History", "Run physical full and incremental WAL backups, and inspect recorded recovery points."),
+            3 => (UiIconKind.History, "Recovery Wizard", "Restore PostgreSQL to a base backup or point-in-time target using archived WAL segments."),
+            _ => (UiIconKind.Link, "Connection & Setup", "Configure PostgreSQL connection, backup paths, and verify WAL settings.")
+        };
+        iconPageHeader.Invalidate();
+    }
+
+    private void UpdateFooterDatabaseLabel()
+    {
+        string db = string.IsNullOrWhiteSpace(txtDatabase.Text) ? "(none)" : txtDatabase.Text.Trim();
+        lblStatusRight.Text = $"{_detectedPgLabel}  |  Database: {db}";
     }
 
     private void WireEventHandlers()
     {
+        btnNavConnection.Click += (_, _) => SelectSection(0);
+        btnNavTraffic.Click += (_, _) => SelectSection(1);
+        btnNavBackup.Click += (_, _) => SelectSection(2);
+        btnNavRecovery.Click += (_, _) => SelectSection(3);
+
+        btnTogglePassword.Click += (_, _) => txtPassword.UseSystemPasswordChar = !txtPassword.UseSystemPasswordChar;
+        txtDatabase.TextChanged += (_, _) => UpdateFooterDatabaseLabel();
+
         btnBrowsePgBin.Click += (_, _) => BrowseForFolder(txtPgBinPath, "Select PostgreSQL bin directory");
         btnBrowsePgData.Click += (_, _) => BrowseForFolder(txtPgDataPath, "Select PostgreSQL data directory");
         btnBrowseBackupRoot.Click += (_, _) =>
@@ -130,10 +168,18 @@ public partial class MainForm : Form
             }
         };
 
-        txtBackupRoot.TextChanged += (_, _) => OnBackupRootChanged();
         txtBackupRoot.Leave += (_, _) => OnBackupRootChanged();
+        txtBackupRoot.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                e.SuppressKeyPress = true;
+                OnBackupRootChanged();
+            }
+        };
 
         btnTestConnection.Click += BtnTestConnection_Click;
+        btnCheckWalSettings.Click += BtnTestConnection_Click;
         btnInitDemoTable.Click += BtnInitDemoTable_Click;
         btnInsert50.Click += BtnInsert50_Click;
         btnRefreshStats.Click += BtnRefreshStats_Click;
@@ -311,6 +357,26 @@ public partial class MainForm : Form
         }
     }
 
+    private static bool TrySelectItemById(ComboBox combo, string? targetId)
+    {
+        if (string.IsNullOrEmpty(targetId))
+        {
+            return false;
+        }
+
+        for (int i = 0; i < combo.Items.Count; i++)
+        {
+            if (combo.Items[i] is BackupComboItem item &&
+                string.Equals(item.Record?.Id, targetId, StringComparison.Ordinal))
+            {
+                combo.SelectedIndex = i;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static void SelectItemByIdOrFirst(ComboBox combo, string? targetId)
     {
         if (combo.Items.Count == 0)
@@ -318,20 +384,10 @@ public partial class MainForm : Form
             return;
         }
 
-        if (!string.IsNullOrEmpty(targetId))
+        if (!TrySelectItemById(combo, targetId))
         {
-            for (int i = 0; i < combo.Items.Count; i++)
-            {
-                if (combo.Items[i] is BackupComboItem item &&
-                    string.Equals(item.Record?.Id, targetId, StringComparison.Ordinal))
-                {
-                    combo.SelectedIndex = i;
-                    return;
-                }
-            }
+            combo.SelectedIndex = 0;
         }
-
-        combo.SelectedIndex = 0;
     }
 
     private void UpdateElevationStatus()
@@ -339,7 +395,7 @@ public partial class MainForm : Form
         bool isElevated = false;
         try
         {
-            isElevated = _serviceManager.IsCurrentProcessElevated();
+            isElevated = WindowsServiceManager.IsProcessElevated();
         }
         catch
         {
@@ -349,13 +405,15 @@ public partial class MainForm : Form
         if (isElevated)
         {
             lblElevationStatus.Text = "Elevated (Administrator)";
-            lblElevationStatus.ForeColor = Color.DarkGreen;
+            lblElevationStatus.ForeColor = UiPalette.SuccessText;
+            pnlElevationBadge.FillColor = UiPalette.SuccessSoftBg;
             btnRelaunchAdmin.Enabled = false;
         }
         else
         {
             lblElevationStatus.Text = "Standard User — PITR service control requires Admin";
-            lblElevationStatus.ForeColor = Color.DarkOrange;
+            lblElevationStatus.ForeColor = UiPalette.WarningText;
+            pnlElevationBadge.FillColor = UiPalette.WarningSoftBg;
             btnRelaunchAdmin.Enabled = true;
         }
     }
@@ -371,10 +429,12 @@ public partial class MainForm : Form
         bool enabled = !busy;
 
         btnTestConnection.Enabled = enabled;
+        btnCheckWalSettings.Enabled = enabled;
         btnBrowsePgBin.Enabled = enabled;
         btnBrowsePgData.Enabled = enabled;
         btnBrowseBackupRoot.Enabled = enabled;
         txtBackupRoot.ReadOnly = busy;
+        txtServiceName.ReadOnly = busy;
 
         btnInitDemoTable.Enabled = enabled;
         btnInsert50.Enabled = enabled;
@@ -396,6 +456,7 @@ public partial class MainForm : Form
             btnRelaunchAdmin.Enabled = false;
         }
 
+        pnlStatusDot.FillColor = busy ? UiPalette.Primary : Color.FromArgb(34, 197, 94);
         lblOperationStatus.Text = string.IsNullOrWhiteSpace(statusText)
             ? (busy ? "Status: Running..." : "Status: Ready")
             : $"Status: {statusText}";
@@ -413,12 +474,12 @@ public partial class MainForm : Form
         if (stats.TableExists)
         {
             lblTableStatus.Text = "Present (public.simulated_orders)";
-            lblTableStatus.ForeColor = Color.DarkGreen;
+            lblTableStatus.ForeColor = UiPalette.SuccessText;
         }
         else
         {
-            lblTableStatus.Text = "MISSING (Dropped or Not Initialized)";
-            lblTableStatus.ForeColor = Color.Firebrick;
+            lblTableStatus.Text = "MISSING (Dropped / Not Init)";
+            lblTableStatus.ForeColor = UiPalette.Danger;
         }
 
         lblRowCount.Text = stats.RowCount.ToString(CultureInfo.InvariantCulture);
@@ -467,25 +528,42 @@ public partial class MainForm : Form
             lblConnectionStatus.Text = status.DatabaseExists
                 ? $"Connected (DB '{config.Database}' ready)"
                 : $"Connected (DB '{config.Database}' not created yet)";
-            lblConnectionStatus.ForeColor = Color.DarkGreen;
+            lblConnectionStatus.ForeColor = UiPalette.SuccessText;
+            pnlConnectionBadge.FillColor = UiPalette.SuccessSoftBg;
             lblPgVersion.Text = status.ServerVersion;
+            string[] verParts = status.ServerVersion.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (verParts.Length >= 2)
+            {
+                _detectedPgLabel = $"{verParts[0]} {verParts[1]}";
+                UpdateFooterDatabaseLabel();
+            }
+
             lblWalLevel.Text = status.WalLevel;
             lblArchiveMode.Text = status.ArchiveMode;
             lblArchiveCommand.Text = string.IsNullOrWhiteSpace(status.ArchiveCommand) ? "(empty)" : status.ArchiveCommand;
 
             if (status.IsWalArchivingReady)
             {
-                lblArchiveMode.ForeColor = Color.DarkGreen;
-                txtWalAdvisory.BackColor = Color.FromArgb(232, 248, 236);
+                lblArchiveMode.ForeColor = UiPalette.SuccessText;
+                pnlWalAdvisory.FillColor = UiPalette.SuccessSoftBg;
+                pnlWalAdvisory.BorderColor = UiPalette.SuccessSoftBorder;
+                txtWalAdvisory.BackColor = UiPalette.SuccessSoftBg;
+                txtWalAdvisory.ForeColor = UiPalette.SuccessText;
                 txtWalAdvisory.Text =
                     "WAL archiving is ACTIVE (wal_level = " + status.WalLevel + ", archive_mode = " + status.ArchiveMode + ")." + Environment.NewLine +
                     "Physical full backups and WAL-based PITR archiving are ready.";
             }
             else
             {
-                lblArchiveMode.ForeColor = Color.DarkOrange;
-                string escapedWalDir = config.WalArchiveRoot.TrimEnd('\\', '/').Replace("\\", "\\\\");
-                txtWalAdvisory.BackColor = SystemColors.Info;
+                lblArchiveMode.ForeColor = UiPalette.WarningText;
+                string escapedWalDir = config.WalArchiveRoot
+                    .TrimEnd('\\', '/')
+                    .Replace("\\", "\\\\")
+                    .Replace("'", "''");
+                pnlWalAdvisory.FillColor = UiPalette.WarningSoftBg;
+                pnlWalAdvisory.BorderColor = UiPalette.WarningSoftBorder;
+                txtWalAdvisory.BackColor = UiPalette.WarningSoftBg;
+                txtWalAdvisory.ForeColor = UiPalette.WarningText;
                 txtWalAdvisory.Text =
                     $"Advisory: archive_mode is currently '{status.ArchiveMode}' (wal_level='{status.WalLevel}').{Environment.NewLine}" +
                     $"PgVault Simulator does NOT modify postgresql.conf automatically.{Environment.NewLine}" +
@@ -513,7 +591,8 @@ public partial class MainForm : Form
             if (!IsDisposed && !Disposing)
             {
                 lblConnectionStatus.Text = "Connection Failed";
-                lblConnectionStatus.ForeColor = Color.Firebrick;
+                lblConnectionStatus.ForeColor = UiPalette.DangerText;
+                pnlConnectionBadge.FillColor = UiPalette.DangerSoftBg;
             }
 
             AppendLog($"[ERROR] Connection test failed: {ex.Message}");
@@ -527,12 +606,13 @@ public partial class MainForm : Form
     private async void BtnInitDemoTable_Click(object? sender, EventArgs e)
     {
         var config = BuildAppConfig();
+        var ct = _lifetimeCts.Token;
         SetBusyState(true, "Initializing demo database & table...");
 
         try
         {
-            await _dataSimulatorService.InitDemoTableAsync(config, AppendLog, _lifetimeCts.Token);
-            var stats = await _dataSimulatorService.GetTableStatsAsync(config.BuildConnectionString(), _lifetimeCts.Token);
+            await _dataSimulatorService.InitDemoTableAsync(config, AppendLog, ct);
+            var stats = await _dataSimulatorService.GetTableStatsAsync(config.BuildConnectionString(), ct);
             if (!IsDisposed && !Disposing)
             {
                 UpdateTelemetryLabels(stats);
@@ -599,7 +679,7 @@ public partial class MainForm : Form
                 UpdateTelemetryLabels(stats);
             }
 
-            AppendLog($"Live stats -> TableExists={stats.TableExists}, RowCount={stats.RowCount}, LastTxn={stats.LastTransactionAt?.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) ?? "N/A"}");
+            AppendLog($"Live stats -> TableExists={stats.TableExists}, RowCount={stats.RowCount}, LastTxn={stats.LastTransactionAt?.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) ?? "N/A"}");
         }
         catch (OperationCanceledException)
         {
@@ -620,7 +700,7 @@ public partial class MainForm : Form
         var config = BuildAppConfig();
         var confirm = MessageBox.Show(
             this,
-            $"This will execute 'DROP TABLE IF EXISTS simulated_orders;' on database '{config.Database}'.\n\nAre you sure you want to simulate a data loss disaster?",
+            $"This will execute 'DROP TABLE IF EXISTS public.simulated_orders;' on database '{config.Database}'.\n\nAre you sure you want to simulate a data loss disaster?",
             "Confirm Disaster Simulation",
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Warning);
@@ -630,13 +710,14 @@ public partial class MainForm : Form
             return;
         }
 
+        var ct = _lifetimeCts.Token;
         SetBusyState(true, "Simulating disaster (DROP TABLE)...");
-        AppendLog($"[DISASTER] Executing DROP TABLE IF EXISTS simulated_orders on '{config.Database}'...");
+        AppendLog($"[DISASTER] Executing DROP TABLE IF EXISTS public.simulated_orders on '{config.Database}'...");
 
         try
         {
-            await _dataSimulatorService.SimulateDisasterDropTableAsync(config.BuildConnectionString(), _lifetimeCts.Token);
-            var stats = await _dataSimulatorService.GetTableStatsAsync(config.BuildConnectionString(), _lifetimeCts.Token);
+            await _dataSimulatorService.SimulateDisasterDropTableAsync(config.BuildConnectionString(), ct);
+            var stats = await _dataSimulatorService.GetTableStatsAsync(config.BuildConnectionString(), ct);
             if (!IsDisposed && !Disposing)
             {
                 UpdateTelemetryLabels(stats);
@@ -671,62 +752,33 @@ public partial class MainForm : Form
             return;
         }
 
+        var ct = _lifetimeCts.Token;
         SetBusyState(true, "Running Physical Full Backup (pg_basebackup)...");
-        var record = new BackupRecord
-        {
-            Type = BackupType.PhysicalFull,
-            Timestamp = DateTime.Now
-        };
-        string outputDir = Path.Combine(config.FullBackupRoot, $"full_{record.Timestamp:yyyyMMdd_HHmmss}_{record.Id}");
-        bool outputDirPreExisted = Directory.Exists(outputDir);
 
         try
         {
-            FileSystemHelper.EnsureBackupDirectories(config.BackupStorageRoot);
-            int rowSnapshot = await TryCaptureRowCountSnapshotAsync(config, _lifetimeCts.Token);
-
-            var cliService = new PostgresCliService(config.PgBinPath);
-            AppendLog($"Starting Physical Full Backup [{record.Id}] -> '{outputDir}'");
-
-            bool success = await cliService.RunPhysicalFullBackupAsync(
-                config.Host,
-                config.Port,
-                config.Username,
-                config.ResolvePassword(),
-                outputDir,
-                AppendLog,
-                _lifetimeCts.Token);
-
-            if (!success)
-            {
-                CleanupPartialDirectory(outputDir, outputDirPreExisted);
-                AppendLog($"[ERROR] Physical Full Backup [{record.Id}] failed. Metadata record was NOT saved.");
-                return;
-            }
-
-            record.FilePath = outputDir;
-            record.SizeBytes = FileSystemHelper.GetDirectorySizeBytes(outputDir);
-            record.TableRowCountSnapshot = rowSnapshot;
-            record.Notes = "pg_basebackup (-F tar -z -X fetch)";
-
+            int rowSnapshot = await TryCaptureRowCountSnapshotAsync(config, ct);
             var metadata = TryResolveMetadataService(config.BackupStorageRoot, createIfMissing: true)
                 ?? new JsonMetadataService(config.BackupStorageRoot);
-            metadata.SaveRecord(record);
 
-            AppendLog($"Physical Full Backup [{record.Id}] completed ({FileSystemHelper.FormatBytes(record.SizeBytes)}).");
-            if (!IsDisposed && !Disposing)
+            var record = await _backupService.RunPhysicalFullBackupAsync(
+                config,
+                metadata,
+                rowSnapshot,
+                AppendLog,
+                ct);
+
+            if (record is not null && !IsDisposed && !Disposing)
             {
                 RefreshHistoryAndWizardDropdowns(createRootIfMissing: true);
             }
         }
         catch (OperationCanceledException)
         {
-            CleanupPartialDirectory(outputDir, outputDirPreExisted);
-            AppendLog($"[WARN] Physical Full Backup [{record.Id}] cancelled.");
+            AppendLog("[WARN] Physical Full Backup cancelled.");
         }
         catch (Exception ex)
         {
-            CleanupPartialDirectory(outputDir, outputDirPreExisted);
             AppendLog($"[ERROR] Physical Full Backup failed: {ex.Message}");
         }
         finally
@@ -748,57 +800,21 @@ public partial class MainForm : Form
             return;
         }
 
+        var ct = _lifetimeCts.Token;
         SetBusyState(true, "Triggering WAL switch (pg_switch_wal)...");
-        var record = new BackupRecord
-        {
-            Type = BackupType.PhysicalIncremental,
-            Timestamp = DateTime.Now
-        };
 
         try
         {
-            FileSystemHelper.EnsureBackupDirectories(config.BackupStorageRoot);
+            int rowSnapshot = await TryCaptureRowCountSnapshotAsync(config, ct);
             var metadata = TryResolveMetadataService(config.BackupStorageRoot, createIfMissing: true)
                 ?? new JsonMetadataService(config.BackupStorageRoot);
 
-            var latestFull = metadata.GetLatestByType(BackupType.PhysicalFull);
-            if (latestFull is null)
-            {
-                AppendLog("[WARN] No prior PhysicalFull backup found in metadata; linking ParentFullBackupId as empty.");
-                record.ParentFullBackupId = string.Empty;
-            }
-            else
-            {
-                record.ParentFullBackupId = latestFull.Id;
-            }
-
-            int rowSnapshot = await TryCaptureRowCountSnapshotAsync(config, _lifetimeCts.Token);
-            string walSegment = await WalArchiveService.TriggerWalSwitchAsync(
-                config.BuildConnectionString("postgres"),
-                _lifetimeCts.Token);
-
-            long archivedSize = WalArchiveService.GetArchivedWalSegmentSize(config.WalArchiveRoot, walSegment);
-            string walPath = Path.Combine(config.WalArchiveRoot, walSegment);
-
-            if (archivedSize == 0)
-            {
-                AppendLog($"[WARN] WAL switched to segment '{walSegment}', but archived file was not found in '{config.WalArchiveRoot}' (Size = 0 B; expected if archive_mode = off).");
-                record.FilePath = config.WalArchiveRoot;
-                record.Notes = "pg_switch_wal() (WAL file not archived; archive_mode may be off)";
-            }
-            else
-            {
-                AppendLog($"Incremental WAL segment '{walSegment}' archived ({FileSystemHelper.FormatBytes(archivedSize)}).");
-                record.FilePath = walPath;
-                record.Notes = "pg_switch_wal()";
-            }
-
-            record.WalSegmentName = walSegment;
-            record.SizeBytes = archivedSize;
-            record.TableRowCountSnapshot = rowSnapshot;
-
-            metadata.SaveRecord(record);
-            AppendLog($"Incremental WAL record [{record.Id}] saved (WAL: '{walSegment}', Parent: '{(string.IsNullOrEmpty(record.ParentFullBackupId) ? "none" : record.ParentFullBackupId)}').");
+            await _backupService.RunIncrementalWalBackupAsync(
+                config,
+                metadata,
+                rowSnapshot,
+                AppendLog,
+                ct);
 
             if (!IsDisposed && !Disposing)
             {
@@ -823,7 +839,23 @@ public partial class MainForm : Form
     {
         if (cmbIncrementalWal.SelectedItem is BackupComboItem item && item.Record is not null)
         {
-            dtpRecoveryTargetTime.Value = item.Record.Timestamp;
+            if (!string.IsNullOrWhiteSpace(item.Record.ParentFullBackupId) &&
+                !TrySelectItemById(cmbFullBackups, item.Record.ParentFullBackupId))
+            {
+                AppendLog($"[WARN] Parent full backup '{item.Record.ParentFullBackupId}' for incremental '{item.Record.Id}' was not found in the full backups list.");
+            }
+
+            DateTime clamped = item.Record.Timestamp;
+            if (clamped < dtpRecoveryTargetTime.MinDate)
+            {
+                clamped = dtpRecoveryTargetTime.MinDate;
+            }
+            else if (clamped > dtpRecoveryTargetTime.MaxDate)
+            {
+                clamped = dtpRecoveryTargetTime.MaxDate;
+            }
+
+            dtpRecoveryTargetTime.Value = clamped;
             dtpRecoveryTargetTime.Checked = true;
         }
         else
@@ -870,7 +902,7 @@ public partial class MainForm : Form
         }
 
         var config = BuildAppConfig();
-        if (!_serviceManager.IsCurrentProcessElevated())
+        if (!WindowsServiceManager.IsProcessElevated())
         {
             AppendLog($"[ERROR] Administrator privileges are required to control '{config.ServiceName}' and perform PITR recovery. Click 'Relaunch as Administrator'.");
             MessageBox.Show(
@@ -904,10 +936,12 @@ public partial class MainForm : Form
             return;
         }
 
+        var ct = _lifetimeCts.Token;
         SetBusyState(true, "Executing Physical PITR Recovery...");
         try
         {
-            var recoveryService = new RecoveryService(_serviceManager);
+            var serviceManager = new WindowsServiceManager(config.ServiceName);
+            var recoveryService = new RecoveryService(serviceManager);
 
             bool success = await Task.Run(
                 () => recoveryService.ExecutePitrRecoveryAsync(
@@ -915,13 +949,13 @@ public partial class MainForm : Form
                     fullItem.Record,
                     targetTime,
                     AppendLog,
-                    _lifetimeCts.Token),
-                _lifetimeCts.Token);
+                    ct),
+                ct);
 
             if (success)
             {
                 AppendLog("Physical PITR Recovery completed successfully.");
-                await TryCaptureRowCountSnapshotAsync(config, _lifetimeCts.Token);
+                await TryCaptureRowCountSnapshotAsync(config, ct);
             }
             else
             {
@@ -939,24 +973,6 @@ public partial class MainForm : Form
         finally
         {
             SetBusyState(false);
-        }
-    }
-
-    private void CleanupPartialDirectory(string directoryPath, bool preExisted)
-    {
-        if (preExisted || string.IsNullOrWhiteSpace(directoryPath) || !Directory.Exists(directoryPath))
-        {
-            return;
-        }
-
-        try
-        {
-            Directory.Delete(directoryPath, recursive: true);
-            AppendLog($"Cleaned up partial backup directory: '{directoryPath}'.");
-        }
-        catch (Exception ex)
-        {
-            AppendLog($"[WARN] Could not clean up partial directory '{directoryPath}': {ex.Message}");
         }
     }
 
