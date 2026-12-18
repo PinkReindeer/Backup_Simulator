@@ -1,12 +1,20 @@
 using System.Globalization;
+using System.ServiceProcess;
 using System.Text;
+using Npgsql;
 using PgVault.Core.Helpers;
 using PgVault.Core.Models;
 
 namespace PgVault.Core.Services;
 
-public class RecoveryService(IWindowsServiceManager serviceManager)
+public class RecoveryService(
+    IWindowsServiceManager serviceManager,
+    Func<AppConfig, CancellationToken, Task<bool>>? isInRecovery = null,
+    TimeSpan? recoveryWaitTimeout = null)
 {
+    private readonly Func<AppConfig, CancellationToken, Task<bool>> _isInRecovery = isInRecovery ?? QueryIsInRecoveryAsync;
+    private readonly TimeSpan _recoveryWaitTimeout = recoveryWaitTimeout ?? TimeSpan.FromMinutes(10);
+
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private static readonly HashSet<string> PitrManagedKeys = new(StringComparer.OrdinalIgnoreCase)
@@ -137,39 +145,110 @@ public class RecoveryService(IWindowsServiceManager serviceManager)
             await File.WriteAllTextAsync(autoConfPath, updatedAutoConf, Utf8NoBom, ct);
 
             onLog($"Starting Windows service '{serviceName}'...");
-            _serviceManager.StartService();
-            onLog("PITR recovery completed and PostgreSQL service started.");
-            return true;
+            try
+            {
+                _serviceManager.StartService();
+            }
+            catch (Exception) when (_serviceManager.GetStatus() == ServiceControllerStatus.StartPending)
+            {
+                onLog($"Service '{serviceName}' is still starting; waiting instead of rolling back...");
+            }
         }
         catch (Exception ex)
         {
             onLog($"[ERROR] PITR recovery failed: {ex.Message}");
-            onLog($"Rolling back '{config.PgDataPath}' from '{preRecoveryBackupDir}'...");
-
-            try
-            {
-                // Ensure PostgreSQL is stopped before touching PgDataPath on rollback.
-                try
-                {
-                    _serviceManager.StopService();
-                }
-                catch
-                {
-                    // Service may already be stopped if failure occurred before StartService.
-                }
-
-                FileSystemHelper.ClearDirectoryContents(config.PgDataPath);
-                FileSystemHelper.CopyDirectory(preRecoveryBackupDir, config.PgDataPath);
-                onLog("Rollback completed. Original data directory contents restored; service left stopped for safety.");
-            }
-            catch (Exception rollbackEx)
-            {
-                onLog($"[CRITICAL] Automatic rollback failed: {rollbackEx.Message}");
-                onLog($"[CRITICAL] Manual recovery required: copy contents of '{preRecoveryBackupDir}' back into '{config.PgDataPath}' before starting '{serviceName}'.");
-            }
-
+            Rollback(config.PgDataPath, preRecoveryBackupDir, onLog);
             return false;
         }
+
+        return await WaitForRecoveryAsync(config, preRecoveryBackupDir, onLog, ct);
+    }
+
+    private void Rollback(string pgDataPath, string preRecoveryBackupDir, Action<string> onLog)
+    {
+        try
+        {
+            _serviceManager.StopService();
+        }
+        catch (Exception ex)
+        {
+            onLog($"[CRITICAL] Could not confirm that '{_serviceManager.ServiceName}' is stopped: {ex.Message}");
+            onLog($"[CRITICAL] Data directory was NOT touched. Stop the service, then copy '{preRecoveryBackupDir}' back into '{pgDataPath}'.");
+            return;
+        }
+
+        try
+        {
+            onLog($"Rolling back '{pgDataPath}' from '{preRecoveryBackupDir}'...");
+            FileSystemHelper.ClearDirectoryContents(pgDataPath);
+            FileSystemHelper.CopyDirectory(preRecoveryBackupDir, pgDataPath);
+            onLog("Rollback completed. Original data directory contents restored; service left stopped for safety.");
+        }
+        catch (Exception ex)
+        {
+            onLog($"[CRITICAL] Automatic rollback failed: {ex.Message}");
+            onLog($"[CRITICAL] Manual recovery required: copy contents of '{preRecoveryBackupDir}' back into '{pgDataPath}' before starting '{_serviceManager.ServiceName}'.");
+        }
+    }
+
+    // "Running" is not "done": with hot_standby the service is up while WAL is still replaying.
+    private async Task<bool> WaitForRecoveryAsync(
+        AppConfig config, string preRecoveryBackupDir, Action<string> onLog, CancellationToken ct)
+    {
+        onLog("Waiting for PostgreSQL to finish replaying WAL...");
+        var deadline = DateTime.UtcNow + _recoveryWaitTimeout;
+        string lastError = "the server is still in recovery";
+
+        while (true)
+        {
+            var status = _serviceManager.GetStatus();
+            if (status == ServiceControllerStatus.Stopped)
+            {
+                onLog("[ERROR] PostgreSQL stopped during recovery (target not reached or WAL missing). Check the PostgreSQL log.");
+                Rollback(config.PgDataPath, preRecoveryBackupDir, onLog);
+                return false;
+            }
+
+            if (status == ServiceControllerStatus.Running)
+            {
+                try
+                {
+                    if (!await _isInRecovery(config, ct))
+                    {
+                        onLog("PITR recovery completed.");
+                        return true;
+                    }
+                }
+                catch (PostgresException ex) when (ex.SqlState.StartsWith("28", StringComparison.Ordinal))
+                {
+                    lastError = ex.Message; // restored cluster has other credentials: retrying cannot help
+                    break;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    lastError = ex.Message;
+                }
+            }
+
+            if (DateTime.UtcNow >= deadline)
+            {
+                break;
+            }
+
+            await Task.Delay(TimeSpan.FromSeconds(1), ct);
+        }
+
+        onLog($"[WARN] Could not confirm that recovery finished: {lastError}. The data directory was left as is; check the PostgreSQL log.");
+        return false;
+    }
+
+    private static async Task<bool> QueryIsInRecoveryAsync(AppConfig config, CancellationToken ct)
+    {
+        var builder = new NpgsqlConnectionStringBuilder(config.BuildConnectionString("postgres")) { Pooling = false };
+        await using var conn = new NpgsqlConnection(builder.ConnectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = new NpgsqlCommand("SELECT pg_is_in_recovery();", conn);
+        return (bool)(await cmd.ExecuteScalarAsync(ct))!;
     }
 
     public static string? ValidateRecoveryPaths(string pgDataPath, string backupStorageRoot)

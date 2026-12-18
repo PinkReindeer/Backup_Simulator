@@ -20,6 +20,12 @@ public class WindowsServiceManager(string serviceName = "postgresql-x64-16") : I
 
     public bool IsCurrentProcessElevated() => IsProcessElevated();
 
+    public ServiceControllerStatus GetStatus()
+    {
+        using var sc = new ServiceController(ServiceName);
+        return sc.Status;
+    }
+
     public void StopService(TimeSpan? timeout = null)
     {
         if (!IsCurrentProcessElevated())

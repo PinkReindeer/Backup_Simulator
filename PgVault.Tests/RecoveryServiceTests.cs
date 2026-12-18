@@ -1,6 +1,8 @@
 using System.Formats.Tar;
 using System.IO.Compression;
+using System.ServiceProcess;
 using System.Text;
+using Npgsql;
 using PgVault.Core.Models;
 using PgVault.Core.Services;
 using Xunit;
@@ -100,7 +102,7 @@ public sealed class RecoveryServiceTests : IDisposable
         });
 
         var svc = new FakeWindowsServiceManager("postgresql-x64-17");
-        var recovery = new RecoveryService(svc);
+        var recovery = NewRecovery(svc);
         var config = new AppConfig
         {
             PgDataPath = pgData,
@@ -139,7 +141,7 @@ public sealed class RecoveryServiceTests : IDisposable
         CreateTarGz(Path.Combine(fullBackupDir, "base.tar.gz"), new Dictionary<string, string> { ["PG_VERSION"] = "16\n" });
 
         var svc = new FakeWindowsServiceManager("postgresql-x64-16");
-        var recovery = new RecoveryService(svc);
+        var recovery = NewRecovery(svc);
         var config = new AppConfig
         {
             PgDataPath = pgData,
@@ -165,7 +167,7 @@ public sealed class RecoveryServiceTests : IDisposable
         await File.WriteAllTextAsync(Path.Combine(fullBackupDir, "base.tar.gz"), "not-a-valid-gzip");
 
         var svc = new FakeWindowsServiceManager("postgresql-x64-16");
-        var recovery = new RecoveryService(svc);
+        var recovery = NewRecovery(svc);
         var config = new AppConfig
         {
             PgDataPath = pgData,
@@ -193,7 +195,7 @@ public sealed class RecoveryServiceTests : IDisposable
         });
 
         var svc = new FakeWindowsServiceManager("postgresql-x64-16") { ThrowOnStart = true };
-        var recovery = new RecoveryService(svc);
+        var recovery = NewRecovery(svc);
         var config = new AppConfig
         {
             PgDataPath = pgData,
@@ -242,19 +244,118 @@ public sealed class RecoveryServiceTests : IDisposable
         public string ServiceName { get; } = serviceName;
         public bool Elevated { get; set; } = true;
         public bool ThrowOnStart { get; set; }
+        public bool ThrowOnStopAfterStart { get; set; }
+        public ServiceControllerStatus Status { get; set; } = ServiceControllerStatus.Running;
+        public ServiceControllerStatus StatusAfterStart { get; set; } = ServiceControllerStatus.Running;
         public int StopCount { get; private set; }
         public int StartCount { get; private set; }
 
         public bool IsCurrentProcessElevated() => Elevated;
-        public void StopService(TimeSpan? timeout = null) => StopCount++;
+        public ServiceControllerStatus GetStatus() => Status;
+
+        public void StopService(TimeSpan? timeout = null)
+        {
+            StopCount++;
+            if (ThrowOnStopAfterStart && StartCount > 0)
+            {
+                throw new InvalidOperationException("Service cannot accept control messages.");
+            }
+
+            Status = ServiceControllerStatus.Stopped;
+        }
 
         public void StartService(TimeSpan? timeout = null)
         {
             StartCount++;
+            Status = StatusAfterStart;
             if (ThrowOnStart)
             {
                 throw new InvalidOperationException("Simulated PostgreSQL startup failure.");
             }
         }
+    }
+
+    private static RecoveryService NewRecovery(IWindowsServiceManager svc) =>
+        new(svc, (_, _) => Task.FromResult(false));
+
+    private static FakeWindowsServiceManager Fake(AppConfig config) => new(config.ServiceName);
+
+    private (AppConfig Config, BackupRecord Record, string PgData) CreateScenario()
+    {
+        string pgData = CreateFakePgDataDir("original");
+        string backupRoot = Path.Combine(_tempRoot, "backups");
+        string fullDir = Path.Combine(backupRoot, "full", "full_x");
+        CreateTarGz(Path.Combine(fullDir, "base.tar.gz"), new Dictionary<string, string> { ["PG_VERSION"] = "16\n" });
+        var config = new AppConfig { PgDataPath = pgData, BackupStorageRoot = backupRoot };
+        var record = new BackupRecord { Type = BackupType.PhysicalFull, FilePath = fullDir, Timestamp = new DateTime(2026, 1, 1) };
+        return (config, record, pgData);
+    }
+
+    [Fact]
+    public async Task Pitr_DoesNotTouchDataDir_WhenServiceCannotBeStoppedForRollback()
+    {
+        var (config, record, pgData) = CreateScenario();
+        var svc = Fake(config);
+        svc.ThrowOnStart = true;
+        svc.ThrowOnStopAfterStart = true;
+
+        Assert.False(await NewRecovery(svc).ExecutePitrRecoveryAsync(config, record, null, _ => { }));
+
+        Assert.True(File.Exists(Path.Combine(pgData, "recovery.signal")));
+        Assert.False(File.Exists(Path.Combine(pgData, "marker.txt")));
+    }
+
+    [Fact]
+    public async Task Pitr_KeepsWaiting_WhenStartTimesOutButServiceIsStillStarting()
+    {
+        var (config, record, _) = CreateScenario();
+        var svc = Fake(config);
+        svc.ThrowOnStart = true;
+        svc.StatusAfterStart = ServiceControllerStatus.StartPending;
+
+        bool ok = await NewRecovery(svc).ExecutePitrRecoveryAsync(config, record, null, message =>
+        {
+            if (message.Contains("still starting")) svc.Status = ServiceControllerStatus.Running;
+        });
+
+        Assert.True(ok);
+        Assert.Equal(1, svc.StopCount);
+    }
+
+    [Fact]
+    public async Task Pitr_ReportsSuccessOnlyAfterServerLeavesRecovery()
+    {
+        var (config, record, _) = CreateScenario();
+        int calls = 0;
+        var recovery = new RecoveryService(Fake(config), (_, _) => Task.FromResult(++calls < 3));
+
+        Assert.True(await recovery.ExecutePitrRecoveryAsync(config, record, null, _ => { }));
+        Assert.Equal(3, calls);
+    }
+
+    [Fact]
+    public async Task Pitr_RollsBack_WhenServerStopsDuringReplay()
+    {
+        var (config, record, pgData) = CreateScenario();
+        var svc = Fake(config);
+        svc.StatusAfterStart = ServiceControllerStatus.Stopped;
+
+        Assert.False(await NewRecovery(svc).ExecutePitrRecoveryAsync(config, record, null, _ => { }));
+        Assert.Equal("original", File.ReadAllText(Path.Combine(pgData, "marker.txt")));
+    }
+
+    [Theory]
+    [InlineData(false)] // still replaying at the deadline
+    [InlineData(true)]  // the restored cluster rejects the password
+    public async Task Pitr_Unconfirmed_ReturnsFalseWithoutRollback(bool authFailure)
+    {
+        var (config, record, pgData) = CreateScenario();
+        Task<bool> Probe(AppConfig c, CancellationToken t) => authFailure
+            ? throw new PostgresException("password authentication failed", "FATAL", "FATAL", "28P01")
+            : Task.FromResult(true);
+        var recovery = new RecoveryService(Fake(config), Probe, authFailure ? TimeSpan.FromMinutes(1) : TimeSpan.Zero);
+
+        Assert.False(await recovery.ExecutePitrRecoveryAsync(config, record, null, _ => { }));
+        Assert.True(File.Exists(Path.Combine(pgData, "recovery.signal")));
     }
 }

@@ -955,6 +955,7 @@ public partial class MainForm : Form
             if (success)
             {
                 AppendLog("Physical PITR Recovery completed successfully.");
+                Npgsql.NpgsqlConnection.ClearAllPools();
                 await TryCaptureRowCountSnapshotAsync(config, ct);
             }
             else
