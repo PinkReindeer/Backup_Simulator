@@ -1,20 +1,68 @@
 using System.Formats.Tar;
 using System.IO.Compression;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using Microsoft.Win32;
 
 namespace PgVault.Core.Helpers;
 
 public static class FileSystemHelper
 {
-    public static void EnsureBackupDirectories(string backupStorageRoot)
+    public static void EnsureBackupDirectories(string backupStorageRoot, string? serviceName = null)
     {
         if (string.IsNullOrWhiteSpace(backupStorageRoot))
         {
             throw new ArgumentException("Backup storage root cannot be empty.", nameof(backupStorageRoot));
         }
 
+        // Only a folder created here gets restricted: never rewrite the ACL of one the user already has.
+        bool isNew = !Directory.Exists(backupStorageRoot);
+        string walArchive = Path.Combine(backupStorageRoot, "wal_archive");
         Directory.CreateDirectory(backupStorageRoot);
         Directory.CreateDirectory(Path.Combine(backupStorageRoot, "full"));
-        Directory.CreateDirectory(Path.Combine(backupStorageRoot, "wal_archive"));
+        Directory.CreateDirectory(walArchive);
+
+        if (isNew && serviceName is not null && OperatingSystem.IsWindows())
+        {
+            RestrictAccess(backupStorageRoot, walArchive, serviceName);
+        }
+    }
+
+    private static void RestrictAccess(string root, string walArchive, string serviceName)
+    {
+        using var key = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{serviceName}");
+
+        // Unknown service account: leave permissions alone rather than cut PostgreSQL off from wal_archive.
+        if (key?.GetValue("ObjectName") is not string account)
+        {
+            return;
+        }
+
+        // Resolved before any ACL changes, so a lookup failure leaves the folder usable.
+        IdentityReference? service = account.Equals("LocalSystem", StringComparison.OrdinalIgnoreCase)
+            ? null
+            : new NTAccount(account.StartsWith(@".\", StringComparison.Ordinal) ? Environment.MachineName + account[1..] : account)
+                .Translate(typeof(SecurityIdentifier));
+
+        static FileSystemAccessRule Allow(IdentityReference who, FileSystemRights rights) =>
+            new(who, rights, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None, AccessControlType.Allow);
+
+        using var me = WindowsIdentity.GetCurrent();
+        var security = new DirectorySecurity();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        security.AddAccessRule(Allow(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), FileSystemRights.FullControl));
+        security.AddAccessRule(Allow(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), FileSystemRights.FullControl));
+        security.AddAccessRule(Allow(me.User!, FileSystemRights.FullControl));
+        new DirectoryInfo(root).SetAccessControl(security);
+
+        if (service is not null)
+        {
+            var archive = new DirectoryInfo(walArchive);
+            var archiveSecurity = archive.GetAccessControl();
+            archiveSecurity.AddAccessRule(Allow(service, FileSystemRights.Modify));
+            archive.SetAccessControl(archiveSecurity);
+        }
     }
 
     public static long GetDirectorySizeBytes(string directoryPath)

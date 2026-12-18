@@ -785,6 +785,7 @@ public partial class MainForm : Form
 
         try
         {
+            FileSystemHelper.EnsureBackupDirectories(config.BackupStorageRoot, config.ServiceName);
             int rowSnapshot = await TryCaptureRowCountSnapshotAsync(config, ct);
             var metadata = TryResolveMetadataService(config.BackupStorageRoot, createIfMissing: true)
                 ?? new JsonMetadataService(config.BackupStorageRoot);
@@ -833,6 +834,7 @@ public partial class MainForm : Form
 
         try
         {
+            FileSystemHelper.EnsureBackupDirectories(config.BackupStorageRoot, config.ServiceName);
             int rowSnapshot = await TryCaptureRowCountSnapshotAsync(config, ct);
             var metadata = TryResolveMetadataService(config.BackupStorageRoot, createIfMissing: true)
                 ?? new JsonMetadataService(config.BackupStorageRoot);

@@ -73,3 +73,10 @@ Update the destination path in `archive_command` to match your chosen **Backup R
 - **Execute PITR Recovery** clears and replaces the contents of the configured **PG Data Path** while preserving the root folder and ACLs. A timestamped safety copy (`pre_recovery_data_yyyyMMdd_HHmmss`) is saved under your **Backup Root** before extraction begins.
 - The Recovery Wizard targets the `postgresql-x64-16` Windows service name by default.
 - The Recovery Wizard only works on a local cluster whose service `-D` path matches **PG Data Path**. Clusters with tablespaces are refused.
+- A newly created Backup Root is limited to Administrators, SYSTEM and you, plus the PostgreSQL service account on `wal_archive`. If the service cannot be found, permissions are left unchanged.
+- An existing Backup Root keeps its old permissions. To tighten it (check the service account with `sc qc postgresql-x64-16`):
+
+  ```powershell
+  icacls C:\PgVaultBackups /inheritance:r /grant:r "Administrators:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "$($env:USERNAME):(OI)(CI)F"
+  icacls C:\PgVaultBackups\wal_archive /grant "NT AUTHORITY\NetworkService:(OI)(CI)M"
+  ```
