@@ -428,4 +428,21 @@ public sealed class RecoveryServiceTests : IDisposable
         Assert.False(await NewRecovery(svc).ExecutePitrRecoveryAsync(config, record, null, _ => { }));
         Assert.True(File.Exists(Path.Combine(pgData, "recovery.signal")));
     }
+
+    [Fact]
+    public async Task Pitr_CopiesOnlyUnarchivedWalFromPreviousCluster()
+    {
+        var (config, record, pgData) = CreateScenario();
+        string oldWal = Path.Combine(pgData, "pg_wal");
+        Directory.CreateDirectory(oldWal);
+        File.WriteAllText(Path.Combine(oldWal, "000000010000000000000002"), "archived");
+        File.WriteAllText(Path.Combine(oldWal, "000000010000000000000003"), "unarchived");
+        Directory.CreateDirectory(config.WalArchiveRoot);
+        File.WriteAllText(Path.Combine(config.WalArchiveRoot, "000000010000000000000002"), "archived");
+
+        Assert.True(await NewRecovery(Fake(config)).ExecutePitrRecoveryAsync(config, record, null, _ => { }));
+
+        Assert.True(File.Exists(Path.Combine(pgData, "pg_wal", "000000010000000000000003")));
+        Assert.False(File.Exists(Path.Combine(pgData, "pg_wal", "000000010000000000000002")));
+    }
 }

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.ServiceProcess;
 using System.Text;
+using System.Text.RegularExpressions;
 using Npgsql;
 using PgVault.Core.Helpers;
 using PgVault.Core.Models;
@@ -17,6 +18,8 @@ public class RecoveryService(
     private readonly TimeSpan _recoveryWaitTimeout = recoveryWaitTimeout ?? TimeSpan.FromMinutes(10);
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
+    private static readonly Regex WalFileName = new("^([0-9A-F]{24}|[0-9A-F]{8}\\.history)$");
 
     private static readonly HashSet<string> PitrManagedKeys = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -150,6 +153,12 @@ public class RecoveryService(
                 onLog($"Extracting bundled WAL archive '{pgWalTarGz}' into '{pgWalTargetDir}'...");
                 await FileSystemHelper.ExtractTarGzAsync(pgWalTarGz, pgWalTargetDir, ct);
             }
+
+            CopyUnarchivedWal(
+                Path.Combine(preRecoveryBackupDir, "pg_wal"),
+                config.WalArchiveRoot,
+                Path.Combine(config.PgDataPath, "pg_wal"),
+                onLog);
 
             string recoverySignalPath = Path.Combine(config.PgDataPath, "recovery.signal");
             onLog($"Creating '{recoverySignalPath}'...");
@@ -365,6 +374,32 @@ public class RecoveryService(
         {
             onLog($"[ERROR] Could not restart service '{_serviceManager.ServiceName}': {ex.Message}");
         }
+    }
+
+    // PostgreSQL PITR docs: copy unarchived segments from the saved pg_wal back before recovery.
+    // Archived ones are skipped so the archiver never has to overwrite a file.
+    private static void CopyUnarchivedWal(string oldWalDir, string archiveDir, string newWalDir, Action<string> onLog)
+    {
+        if (!Directory.Exists(oldWalDir))
+        {
+            return;
+        }
+
+        Directory.CreateDirectory(newWalDir);
+        int copied = 0;
+        foreach (string file in Directory.EnumerateFiles(oldWalDir))
+        {
+            string name = Path.GetFileName(file);
+            if (!WalFileName.IsMatch(name) || File.Exists(Path.Combine(archiveDir, name)))
+            {
+                continue;
+            }
+
+            File.Copy(file, Path.Combine(newWalDir, name), overwrite: true);
+            copied++;
+        }
+
+        onLog($"Copied {copied} unarchived WAL file(s) from the previous pg_wal.");
     }
 
     public static string? ValidateRecoveryPaths(string pgDataPath, string backupStorageRoot)
