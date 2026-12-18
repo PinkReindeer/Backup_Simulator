@@ -33,6 +33,8 @@ public class RecoveryService(
 
     public bool StayOnBackupTimeline { get; init; }
 
+    public bool CompletionUnconfirmed { get; private set; }
+
     public async Task<bool> ExecutePitrRecoveryAsync(
         AppConfig config,
         BackupRecord fullBackup,
@@ -43,6 +45,7 @@ public class RecoveryService(
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(fullBackup);
         ArgumentNullException.ThrowIfNull(onLog);
+        CompletionUnconfirmed = false;
 
         if (fullBackup.Type != BackupType.PhysicalFull)
         {
@@ -117,7 +120,7 @@ public class RecoveryService(
 
             if (IsPostmasterRunning(config.PgDataPath))
             {
-                throw new InvalidOperationException($"A PostgreSQL server is still running on '{config.PgDataPath}' (see postmaster.pid)");
+                throw new InvalidOperationException($"A PostgreSQL server is still running on '{config.PgDataPath}' (see postmaster.pid); stop it with: pg_ctl stop -D \"{config.PgDataPath}\"");
             }
 
             if (hadExistingData)
@@ -214,7 +217,7 @@ public class RecoveryService(
         catch (Exception ex)
         {
             onLog($"[CRITICAL] Could not confirm that '{_serviceManager.ServiceName}' is stopped: {ex.Message}");
-            onLog($"[CRITICAL] Data directory was NOT touched. Stop the service, then copy '{preRecoveryBackupDir}' back into '{pgDataPath}'.");
+            onLog($"[CRITICAL] Data directory was NOT touched. Stop the service and any server left running (pg_ctl stop -D \"{pgDataPath}\"), then copy '{preRecoveryBackupDir}' back into '{pgDataPath}'.");
             return;
         }
 
@@ -239,30 +242,40 @@ public class RecoveryService(
         onLog("Waiting for PostgreSQL to finish replaying WAL...");
         var deadline = DateTime.UtcNow + _recoveryWaitTimeout;
         string lastError = "the server is still in recovery";
+        bool outsideService;
 
         while (true)
         {
             var status = _serviceManager.GetStatus();
-            if (status == ServiceControllerStatus.Stopped)
+            // pg_ctl reports Stopped after 60 s while the postmaster it started keeps replaying.
+            outsideService = status == ServiceControllerStatus.Stopped && IsPostmasterRunning(config.PgDataPath);
+            if (status == ServiceControllerStatus.Stopped && !outsideService)
             {
                 onLog("[ERROR] PostgreSQL stopped during recovery (target not reached or WAL missing). Check the PostgreSQL log.");
                 Rollback(config.PgDataPath, preRecoveryBackupDir, onLog);
                 return false;
             }
 
-            if (status == ServiceControllerStatus.Running)
+            if (status == ServiceControllerStatus.Running || outsideService)
             {
                 try
                 {
                     if (!await _isInRecovery(config, ct))
                     {
                         onLog("PITR recovery completed.");
+                        if (outsideService)
+                        {
+                            WarnRunningOutsideService(config, onLog);
+                        }
+
                         return true;
                     }
                 }
-                catch (PostgresException ex) when (ex.SqlState.StartsWith("28", StringComparison.Ordinal))
+                catch (NpgsqlException ex) when (
+                    (ex as PostgresException)?.SqlState.StartsWith("28", StringComparison.Ordinal) == true ||
+                    ex.Message.StartsWith("No password has been provided", StringComparison.Ordinal))
                 {
-                    lastError = ex.Message; // restored cluster has other credentials: retrying cannot help
+                    lastError = ex.Message; // wrong or missing password: retrying cannot help
                     break;
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
@@ -279,9 +292,19 @@ public class RecoveryService(
             await Task.Delay(TimeSpan.FromSeconds(1), ct);
         }
 
+        CompletionUnconfirmed = true;
         onLog($"[WARN] Could not confirm that recovery finished: {lastError}. The data directory was left as is; check the PostgreSQL log.");
+        if (outsideService)
+        {
+            WarnRunningOutsideService(config, onLog);
+        }
+
         return false;
     }
+
+    private void WarnRunningOutsideService(AppConfig config, Action<string> onLog) =>
+        onLog($"[WARN] PostgreSQL is running outside the '{_serviceManager.ServiceName}' service. " +
+              $"Stop it with: pg_ctl stop -D \"{config.PgDataPath}\" (pg_ctl is in '{config.PgBinPath}'), then start the service.");
 
     private static async Task<bool> QueryIsInRecoveryAsync(AppConfig config, CancellationToken ct)
     {

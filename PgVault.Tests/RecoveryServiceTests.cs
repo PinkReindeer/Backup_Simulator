@@ -1,5 +1,8 @@
+using System.Buffers.Binary;
 using System.Formats.Tar;
 using System.IO.Compression;
+using System.Net;
+using System.Net.Sockets;
 using System.ServiceProcess;
 using System.Text;
 using Npgsql;
@@ -280,6 +283,13 @@ public sealed class RecoveryServiceTests : IDisposable
     private static RecoveryService NewRecovery(IWindowsServiceManager svc) =>
         new(svc, (_, _) => Task.FromResult(false));
 
+    private static void AddRunningPostmaster(BackupRecord record) =>
+        CreateTarGz(Path.Combine(record.FilePath, "base.tar.gz"), new Dictionary<string, string>
+        {
+            ["PG_VERSION"] = "16\n",
+            ["postmaster.pid"] = "not-a-pid" // unreadable counts as a running server
+        });
+
     private static FakeWindowsServiceManager Fake(AppConfig config) =>
         new(config.ServiceName) { DataDirectory = config.PgDataPath };
 
@@ -360,6 +370,7 @@ public sealed class RecoveryServiceTests : IDisposable
 
         Assert.False(await recovery.ExecutePitrRecoveryAsync(config, record, null, _ => { }));
         Assert.True(File.Exists(Path.Combine(pgData, "recovery.signal")));
+        Assert.True(recovery.CompletionUnconfirmed);
     }
 
     [Theory]
@@ -417,16 +428,95 @@ public sealed class RecoveryServiceTests : IDisposable
     public async Task Pitr_DoesNotRollBack_WhileAServerStillRunsOnTheDirectory()
     {
         var (config, record, pgData) = CreateScenario();
-        CreateTarGz(Path.Combine(record.FilePath, "base.tar.gz"), new Dictionary<string, string>
-        {
-            ["PG_VERSION"] = "16\n",
-            ["postmaster.pid"] = "not-a-pid"
-        });
+        AddRunningPostmaster(record);
+        var svc = Fake(config);
+        svc.ThrowOnStart = true;
+        svc.StatusAfterStart = ServiceControllerStatus.Stopped;
+        var log = new List<string>();
+
+        Assert.False(await NewRecovery(svc).ExecutePitrRecoveryAsync(config, record, null, log.Add));
+        Assert.True(File.Exists(Path.Combine(pgData, "recovery.signal")));
+        Assert.Contains(log, m => m.Contains("pg_ctl stop"));
+    }
+
+    // pg_ctl shows the service as Stopped after 60 s even though the postmaster is still replaying.
+    [Fact]
+    public async Task Pitr_KeepsWaiting_WhenServiceReportsStoppedButTheServerStillRuns()
+    {
+        var (config, record, pgData) = CreateScenario();
+        AddRunningPostmaster(record);
         var svc = Fake(config);
         svc.StatusAfterStart = ServiceControllerStatus.Stopped;
+        var log = new List<string>();
 
-        Assert.False(await NewRecovery(svc).ExecutePitrRecoveryAsync(config, record, null, _ => { }));
+        Assert.True(await NewRecovery(svc).ExecutePitrRecoveryAsync(config, record, null, log.Add));
         Assert.True(File.Exists(Path.Combine(pgData, "recovery.signal")));
+        Assert.Contains(log, m => m.Contains("pg_ctl stop"));
+    }
+
+    // Real Npgsql probe against a server that asks for SCRAM while no password is set.
+    [Fact]
+    public async Task Pitr_GivesUpAtOnce_WhenNoPasswordWasTyped()
+    {
+        var (config, record, _) = CreateScenario();
+        using var server = new TcpListener(IPAddress.Loopback, 0);
+        server.Start();
+        config.Host = "127.0.0.1";
+        config.Port = ((IPEndPoint)server.LocalEndpoint).Port;
+        _ = Task.Run(async () =>
+        {
+            byte[] askForScram = [(byte)'R', 0, 0, 0, 23, 0, 0, 0, 10, .. "SCRAM-SHA-256"u8, 0, 0];
+            while (true)
+            {
+                using var client = await server.AcceptTcpClientAsync();
+                var stream = client.GetStream();
+                while (true)
+                {
+                    byte[] head = new byte[8];
+                    await stream.ReadExactlyAsync(head);
+                    int code = BinaryPrimitives.ReadInt32BigEndian(head.AsSpan(4));
+                    await stream.ReadExactlyAsync(new byte[BinaryPrimitives.ReadInt32BigEndian(head) - 8]);
+                    if (code is not (80877103 or 80877104)) break;
+                    stream.WriteByte((byte)'N'); // no SSL, no GSS encryption
+                }
+
+                await stream.WriteAsync(askForScram);
+                _ = await stream.ReadAsync(new byte[256]); // until the client hangs up
+            }
+        });
+        var recovery = new RecoveryService(Fake(config), recoveryWaitTimeout: TimeSpan.FromMinutes(1));
+
+        // A developer's own PGPASSWORD or pgpass.conf would answer the fake server.
+        string? password = Environment.GetEnvironmentVariable("PGPASSWORD");
+        string? passFile = Environment.GetEnvironmentVariable("PGPASSFILE");
+        Environment.SetEnvironmentVariable("PGPASSWORD", null);
+        string emptyPassFile = Path.Combine(record.FilePath, "empty-pgpass");
+        File.WriteAllText(emptyPassFile, string.Empty);
+        Environment.SetEnvironmentVariable("PGPASSFILE", emptyPassFile);
+        try
+        {
+            var run = recovery.ExecutePitrRecoveryAsync(config, record, null, _ => { });
+            Assert.False(await run.WaitAsync(TimeSpan.FromSeconds(15))); // retrying would take the full minute
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PGPASSWORD", password);
+            Environment.SetEnvironmentVariable("PGPASSFILE", passFile);
+        }
+
+        Assert.True(recovery.CompletionUnconfirmed);
+    }
+
+    [Fact]
+    public async Task Pitr_KeepsRetrying_WhileTheServerRefusesConnections()
+    {
+        var (config, record, _) = CreateScenario();
+        int calls = 0;
+        Task<bool> Probe(AppConfig c, CancellationToken t) => ++calls < 2
+            ? throw new NpgsqlException("Failed to connect", new SocketException())
+            : Task.FromResult(false);
+
+        Assert.True(await new RecoveryService(Fake(config), Probe).ExecutePitrRecoveryAsync(config, record, null, _ => { }));
     }
 
     [Fact]

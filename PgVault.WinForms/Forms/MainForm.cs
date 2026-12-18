@@ -46,6 +46,8 @@ public partial class MainForm : Form
             txtPgDataPath.Text = c.PgDataPath;
             txtBackupRoot.Text = c.BackupStorageRoot;
             txtServiceName.Text = c.ServiceName;
+            AppendLog("[INFO] Settings restored. Re-enter the password: it is never passed to the new window.");
+            Shown += (_, _) => txtPassword.Focus();
         }
         catch (Exception ex) when (ex is FormatException or JsonException or ArgumentException)
         {
@@ -1024,6 +1026,11 @@ public partial class MainForm : Form
                 }
 
                 await TryCaptureRowCountSnapshotAsync(config, ct);
+            }
+            else if (recoveryService.CompletionUnconfirmed)
+            {
+                Npgsql.NpgsqlConnection.ClearAllPools();
+                AppendLog("[WARN] Physical PITR Recovery is NOT CONFIRMED (not necessarily failed). Check the PostgreSQL log before restoring the safety copy or running PITR again.");
             }
             else
             {
