@@ -25,10 +25,13 @@ public class RecoveryService(
     {
         "restore_command",
         "recovery_target_time",
+        "recovery_target_timeline",
         "recovery_target_action"
     };
 
     private readonly IWindowsServiceManager _serviceManager = serviceManager ?? throw new ArgumentNullException(nameof(serviceManager));
+
+    public bool StayOnBackupTimeline { get; init; }
 
     public async Task<bool> ExecutePitrRecoveryAsync(
         AppConfig config,
@@ -93,7 +96,7 @@ public class RecoveryService(
             return false;
         }
 
-        string? preflightError = CheckPreflight(config, fullBackup);
+        string? preflightError = CheckPreflight(config, fullBackup, recoveryTargetTime);
         if (preflightError is not null)
         {
             onLog($"[ERROR] {preflightError}");
@@ -172,7 +175,8 @@ public class RecoveryService(
             string updatedAutoConf = BuildAutoConfWithPitrSettings(
                 existingLines,
                 config.WalArchiveRoot,
-                recoveryTargetTime);
+                recoveryTargetTime,
+                StayOnBackupTimeline);
 
             onLog($"Writing PITR recovery settings to '{autoConfPath}'...");
             await File.WriteAllTextAsync(autoConfPath, updatedAutoConf, Utf8NoBom, ct);
@@ -288,8 +292,18 @@ public class RecoveryService(
         return (bool)(await cmd.ExecuteScalarAsync(ct))!;
     }
 
-    private string? CheckPreflight(AppConfig config, BackupRecord fullBackup)
+    private string? CheckPreflight(AppConfig config, BackupRecord fullBackup, DateTime? recoveryTargetTime)
     {
+        if (recoveryTargetTime < fullBackup.Timestamp)
+        {
+            return $"Target time is earlier than the full backup ({fullBackup.Timestamp:yyyy-MM-dd HH:mm:ss}). Pick an older backup.";
+        }
+
+        if (recoveryTargetTime > DateTime.Now)
+        {
+            return "Target time is in the future.";
+        }
+
         string host = config.Host.Trim();
         if (!(host.ToLowerInvariant() is "localhost" or "127.0.0.1" or "::1") &&
             !string.Equals(host, Environment.MachineName, StringComparison.OrdinalIgnoreCase))
@@ -441,7 +455,8 @@ public class RecoveryService(
     public static string BuildAutoConfWithPitrSettings(
         IEnumerable<string>? existingLines,
         string walArchivePath,
-        DateTime? recoveryTargetTime)
+        DateTime? recoveryTargetTime,
+        bool stayOnBackupTimeline = false)
     {
         var outputLines = new List<string>();
 
@@ -481,6 +496,8 @@ public class RecoveryService(
             outputLines.Add($"recovery_target_time = '{formattedTime}'");
         }
 
+        // "current" = the base backup's timeline, needed to redo a recovery past an earlier one.
+        outputLines.Add($"recovery_target_timeline = '{(stayOnBackupTimeline ? "current" : "latest")}'");
         outputLines.Add("recovery_target_action = 'promote'");
 
         return string.Join(Environment.NewLine, outputLines) + Environment.NewLine;

@@ -49,6 +49,12 @@ public static class WalArchiveService
         await using var conn = new NpgsqlConnection(connectionString);
         await conn.OpenAsync(ct);
 
+        // A commit after the record's timestamp gives recovery_target_time a point to stop at.
+        await using (var marker = new NpgsqlCommand("SELECT pg_current_xact_id();", conn))
+        {
+            await marker.ExecuteNonQueryAsync(ct);
+        }
+
         await using var cmd = new NpgsqlCommand("SELECT pg_walfile_name(pg_switch_wal());", conn);
         var walFileName = (string?)await cmd.ExecuteScalarAsync(ct);
         return walFileName ?? string.Empty;

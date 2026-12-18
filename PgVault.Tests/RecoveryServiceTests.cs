@@ -58,7 +58,7 @@ public sealed class RecoveryServiceTests : IDisposable
     {
         string result = RecoveryService.BuildAutoConfWithPitrSettings(null, @"C:\Backups\wal_archive", null);
 
-        Assert.DoesNotContain("recovery_target_time", result);
+        Assert.DoesNotContain("recovery_target_time =", result);
         Assert.Contains("recovery_target_action = 'promote'", result);
     }
 
@@ -109,7 +109,7 @@ public sealed class RecoveryServiceTests : IDisposable
             BackupStorageRoot = backupRoot,
             ServiceName = "postgresql-x64-17"
         };
-        var record = new BackupRecord { Id = "full0001", Type = BackupType.PhysicalFull, FilePath = fullBackupDir };
+        var record = new BackupRecord { Id = "full0001", Type = BackupType.PhysicalFull, FilePath = fullBackupDir, Timestamp = new DateTime(2026, 6, 14) };
 
         bool ok = await recovery.ExecutePitrRecoveryAsync(
             config,
@@ -444,5 +444,29 @@ public sealed class RecoveryServiceTests : IDisposable
 
         Assert.True(File.Exists(Path.Combine(pgData, "pg_wal", "000000010000000000000003")));
         Assert.False(File.Exists(Path.Combine(pgData, "pg_wal", "000000010000000000000002")));
+    }
+
+    [Theory]
+    [InlineData(-1)]      // before the full backup
+    [InlineData(100000)]  // in the future
+    public async Task Pitr_RejectsUnreachableTarget_BeforeStoppingService(int days)
+    {
+        var (config, record, _) = CreateScenario();
+        var svc = Fake(config);
+
+        Assert.False(await NewRecovery(svc).ExecutePitrRecoveryAsync(config, record, record.Timestamp.AddDays(days), _ => { }));
+        Assert.Equal(0, svc.StopCount);
+    }
+
+    [Theory]
+    [InlineData(false, "latest")]
+    [InlineData(true, "current")]
+    public void AutoConf_WritesTimelineOnce(bool stay, string expected)
+    {
+        string result = RecoveryService.BuildAutoConfWithPitrSettings(
+            ["recovery_target_timeline = '7'"], @"C:\b\wal_archive", null, stay);
+
+        Assert.Contains($"recovery_target_timeline = '{expected}'", result);
+        Assert.DoesNotContain("'7'", result);
     }
 }

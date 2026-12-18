@@ -133,6 +133,7 @@ partial class MainForm
     private ComboBox cmbFullBackups = null!;
     private ComboBox cmbIncrementalWal = null!;
     private DateTimePicker dtpRecoveryTargetTime = null!;
+    private CheckBox chkStayOnBackupTimeline = null!;
     private RoundedButton btnExecutePitr = null!;
 
     // Bottom Console & Status Bar
@@ -1126,6 +1127,13 @@ partial class MainForm
         };
         pnlTargetRow.Controls.Add(dtpRecoveryTargetTime);
         pnlTargetRow.Controls.Add(lblTargetHint);
+        chkStayOnBackupTimeline = new CheckBox
+        {
+            Anchor = AnchorStyles.Top | AnchorStyles.Left,
+            AutoSize = true,
+            Name = "chkStayOnBackupTimeline",
+            Text = "Stay on backup's timeline (redo a recovery past an earlier one)"
+        };
 
         // Footer bar docked cleanly at bottom of PITR card
         var tlpPitrFooter = new TableLayoutPanel
@@ -1182,6 +1190,7 @@ partial class MainForm
         pitrGrid.Controls.Add(cmbIncrementalWal, 1, 1);
         pitrGrid.Controls.Add(lblRecoveryTargetTime, 0, 2);
         pitrGrid.Controls.Add(pnlTargetRow, 1, 2);
+        pitrGrid.Controls.Add(chkStayOnBackupTimeline, 1, 3);
 
         cardPitrRecovery.Controls.Add(pitrGrid);
         cardPitrRecovery.Controls.Add(tlpPitrFooter);

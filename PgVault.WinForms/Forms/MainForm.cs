@@ -842,6 +842,11 @@ public partial class MainForm : Form
     {
         if (cmbIncrementalWal.SelectedItem is BackupComboItem item && item.Record is not null)
         {
+            if (item.Record.SizeBytes == 0)
+            {
+                AppendLog($"[WARN] The WAL of incremental '{item.Record.Id}' was not archived; recovery to this point may fail.");
+            }
+
             if (!string.IsNullOrWhiteSpace(item.Record.ParentFullBackupId) &&
                 !TrySelectItemById(cmbFullBackups, item.Record.ParentFullBackupId))
             {
@@ -927,6 +932,7 @@ public partial class MainForm : Form
             $"Execute Physical PITR Recovery?\n\n" +
             $"Base Full Backup: [{fullItem.Record.Id}] {fullItem.Record.FilePath}\n" +
             $"Target Time: {targetSummary}\n" +
+            $"Timeline: {(chkStayOnBackupTimeline.Checked ? "backup's own" : "latest")}\n" +
             $"Service: {config.ServiceName}\n" +
             $"Data Directory: {config.PgDataPath}\n\n" +
             $"A safety copy of the current data directory will be saved before extraction.",
@@ -944,7 +950,10 @@ public partial class MainForm : Form
         try
         {
             var serviceManager = new WindowsServiceManager(config.ServiceName);
-            var recoveryService = new RecoveryService(serviceManager);
+            var recoveryService = new RecoveryService(serviceManager)
+            {
+                StayOnBackupTimeline = chkStayOnBackupTimeline.Checked
+            };
 
             bool success = await Task.Run(
                 () => recoveryService.ExecutePitrRecoveryAsync(
