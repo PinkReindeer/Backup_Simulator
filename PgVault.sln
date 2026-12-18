@@ -7,6 +7,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PgVault.Core", "PgVault.Cor
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PgVault.WinForms", "PgVault.WinForms\PgVault.WinForms.csproj", "{1D31C297-4A69-4F9F-99D5-802C69867F12}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PgVault.Tests", "PgVault.Tests\PgVault.Tests.csproj", "{DCC24609-BDFB-401F-A3BC-30DBD499E10A}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
