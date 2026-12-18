@@ -10,4 +10,11 @@ public sealed record WalStatusInfo(
     public bool IsWalArchivingReady =>
         (WalLevel is "replica" or "logical") &&
         (ArchiveMode is "on" or "always");
+
+    // shortcut: matches the folder inside archive_command; scripts or archive_library show as "not confirmed".
+    public bool IsReadyFor(string walArchiveRoot) =>
+        IsWalArchivingReady &&
+        Normalize(ArchiveCommand).Contains(Normalize(walArchiveRoot).TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
+
+    private static string Normalize(string path) => path.Replace('/', '\\').Replace("\\\\", "\\");
 }

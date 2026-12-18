@@ -217,4 +217,18 @@ public sealed class BackupAndMetadataTests : IDisposable
 
         Assert.True(File.Exists(Path.Combine(outputDir!, "base.tar.gz")));
     }
+
+    [Theory]
+    [InlineData("on", @"C:\PgVaultBackups\wal_archive", @"copy ""%p"" ""C:\PgVaultBackups\wal_archive\%f""", true)]
+    [InlineData("on", @"C:\PgVaultBackups\wal_archive", @"copy ""%p"" ""C:/PgVaultBackups/wal_archive/%f""", true)]
+    [InlineData("on", @"D:\My Backups\wal_archive", @"copy ""%p"" ""D:\My Backups\wal_archive\%f""", true)]
+    [InlineData("on", @"C:\PgVaultBackups\wal_archive", @"copy ""%p"" ""D:\wal\%f""", false)]
+    [InlineData("on", @"C:\PgVaultBackups\wal_archive", @"copy ""%p"" ""C:\PgVaultBackups\wal_archive2\%f""", false)]
+    [InlineData("on", @"C:\PgVaultBackups\wal_archive", "", false)]
+    [InlineData("off", @"C:\PgVaultBackups\wal_archive", @"copy ""%p"" ""C:\PgVaultBackups\wal_archive\%f""", false)]
+    public void WalStatus_IsReadyFor_ChecksArchiveDestination(string mode, string root, string command, bool expected)
+    {
+        var status = new WalStatusInfo("PostgreSQL 16", "replica", mode, command, true);
+        Assert.Equal(expected, status.IsReadyFor(root));
+    }
 }

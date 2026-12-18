@@ -545,7 +545,7 @@ public partial class MainForm : Form
             lblArchiveMode.Text = status.ArchiveMode;
             lblArchiveCommand.Text = string.IsNullOrWhiteSpace(status.ArchiveCommand) ? "(empty)" : status.ArchiveCommand;
 
-            if (status.IsWalArchivingReady)
+            if (status.IsReadyFor(config.WalArchiveRoot))
             {
                 lblArchiveMode.ForeColor = UiPalette.SuccessText;
                 pnlWalAdvisory.FillColor = UiPalette.SuccessSoftBg;
@@ -568,7 +568,7 @@ public partial class MainForm : Form
                 txtWalAdvisory.BackColor = UiPalette.WarningSoftBg;
                 txtWalAdvisory.ForeColor = UiPalette.WarningText;
                 txtWalAdvisory.Text =
-                    $"Advisory: archive_mode is currently '{status.ArchiveMode}' (wal_level='{status.WalLevel}').{Environment.NewLine}" +
+                    $"Advisory: WAL is not confirmed to reach '{config.WalArchiveRoot}' (archive_mode='{status.ArchiveMode}', wal_level='{status.WalLevel}').{Environment.NewLine}" +
                     $"PgVault Simulator does NOT modify postgresql.conf automatically.{Environment.NewLine}" +
                     $"Connection, Traffic Simulator, Physical Full, and pg_switch_wal() still work.{Environment.NewLine}" +
                     $"To enable full WAL file archiving for PITR, add these lines to postgresql.conf and restart {config.ServiceName}:{Environment.NewLine}" +
@@ -580,9 +580,9 @@ public partial class MainForm : Form
 
             AppendLog($"Connected: {status.ServerVersion}");
             AppendLog($"WAL settings -> wal_level={status.WalLevel}, archive_mode={status.ArchiveMode}, archive_command='{status.ArchiveCommand}'");
-            if (!status.IsWalArchivingReady)
+            if (!status.IsReadyFor(config.WalArchiveRoot))
             {
-                AppendLog("[WARN] archive_mode is not 'on'. WAL switch will still run, but archived segments will not be copied to wal_archive unless configured in postgresql.conf.");
+                AppendLog($"[WARN] WAL archiving to '{config.WalArchiveRoot}' is not confirmed; PITR may lose changes made after the last full backup.");
             }
         }
         catch (OperationCanceledException)
@@ -896,6 +896,21 @@ public partial class MainForm : Form
         }
     }
 
+    private async Task<string?> GetWalArchivingWarningAsync(AppConfig config)
+    {
+        try
+        {
+            var wal = await _dataSimulatorService.TestConnectionAndWalAsync(config, _lifetimeCts.Token);
+            return wal.IsReadyFor(config.WalArchiveRoot)
+                ? null
+                : $"WAL archiving to '{config.WalArchiveRoot}' is not confirmed.";
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return $"WAL archiving cannot be checked: {ex.Message}";
+        }
+    }
+
     private async void BtnExecutePitr_Click(object? sender, EventArgs e)
     {
         if (cmbFullBackups.SelectedItem is not BackupComboItem fullItem || fullItem.Record is null)
@@ -927,6 +942,10 @@ public partial class MainForm : Form
             ? targetTime.Value.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
             : "Latest available WAL";
 
+        SetBusyState(true, "Checking WAL archiving...");
+        string? walWarning = await GetWalArchivingWarningAsync(config);
+        SetBusyState(false);
+
         var confirm = MessageBox.Show(
             this,
             $"Execute Physical PITR Recovery?\n\n" +
@@ -935,7 +954,8 @@ public partial class MainForm : Form
             $"Timeline: {(chkStayOnBackupTimeline.Checked ? "backup's own" : "latest")}\n" +
             $"Service: {config.ServiceName}\n" +
             $"Data Directory: {config.PgDataPath}\n\n" +
-            $"A safety copy of the current data directory will be saved before extraction.",
+            $"A safety copy of the current data directory will be saved before extraction." +
+            (walWarning is null ? string.Empty : $"\n\nWARNING: {walWarning} Changes made after the backup may be lost."),
             "Confirm Physical PITR Recovery",
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Warning);
@@ -968,6 +988,11 @@ public partial class MainForm : Form
             {
                 AppendLog("Physical PITR Recovery completed successfully.");
                 Npgsql.NpgsqlConnection.ClearAllPools();
+                if (await GetWalArchivingWarningAsync(config) is { } afterRestore)
+                {
+                    AppendLog($"[WARN] Check the restored postgresql.conf. {afterRestore}");
+                }
+
                 await TryCaptureRowCountSnapshotAsync(config, ct);
             }
             else
