@@ -336,6 +336,8 @@ public partial class MainForm : Form
             cmbFullBackups.EndUpdate();
         }
 
+        // Repopulating must not look like a user choice: the handler rewrites target time and full backup.
+        cmbIncrementalWal.SelectedIndexChanged -= CmbIncrementalWal_SelectedIndexChanged;
         cmbIncrementalWal.BeginUpdate();
         try
         {
@@ -354,6 +356,7 @@ public partial class MainForm : Form
         finally
         {
             cmbIncrementalWal.EndUpdate();
+            cmbIncrementalWal.SelectedIndexChanged += CmbIncrementalWal_SelectedIndexChanged;
         }
     }
 
