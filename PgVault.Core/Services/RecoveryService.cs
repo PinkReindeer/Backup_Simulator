@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.ServiceProcess;
 using System.Text;
@@ -89,23 +90,46 @@ public class RecoveryService(
             return false;
         }
 
-        onLog($"Stopping Windows service '{serviceName}'...");
-        _serviceManager.StopService();
+        string? preflightError = CheckPreflight(config, fullBackup);
+        if (preflightError is not null)
+        {
+            onLog($"[ERROR] {preflightError}");
+            return false;
+        }
 
         string preRecoveryBackupDir = Path.Combine(
             config.BackupStorageRoot,
             $"pre_recovery_data_{DateTime.Now:yyyyMMdd_HHmmss}");
-
         bool hadExistingData = Directory.Exists(config.PgDataPath);
-        if (hadExistingData)
+        bool wasRunning = false;
+
+        try
         {
-            onLog($"Backing up existing data directory to '{preRecoveryBackupDir}'...");
-            FileSystemHelper.CopyDirectory(config.PgDataPath, preRecoveryBackupDir);
+            wasRunning = _serviceManager.GetStatus() == ServiceControllerStatus.Running;
+            onLog($"Stopping Windows service '{serviceName}'...");
+            _serviceManager.StopService();
+
+            if (IsPostmasterRunning(config.PgDataPath))
+            {
+                throw new InvalidOperationException($"A PostgreSQL server is still running on '{config.PgDataPath}' (see postmaster.pid)");
+            }
+
+            if (hadExistingData)
+            {
+                onLog($"Backing up existing data directory to '{preRecoveryBackupDir}'...");
+                FileSystemHelper.CopyDirectory(config.PgDataPath, preRecoveryBackupDir);
+            }
+            else
+            {
+                Directory.CreateDirectory(config.PgDataPath);
+                Directory.CreateDirectory(preRecoveryBackupDir);
+            }
         }
-        else
+        catch (Exception ex)
         {
-            Directory.CreateDirectory(config.PgDataPath);
-            Directory.CreateDirectory(preRecoveryBackupDir);
+            onLog($"[ERROR] Could not prepare recovery: {ex.Message}. The data directory was not modified.");
+            AbortBeforeChanges(preRecoveryBackupDir, wasRunning, onLog);
+            return false;
         }
 
         try
@@ -169,6 +193,10 @@ public class RecoveryService(
         try
         {
             _serviceManager.StopService();
+            if (IsPostmasterRunning(pgDataPath))
+            {
+                throw new InvalidOperationException("postmaster.pid shows a server still running on the data directory.");
+            }
         }
         catch (Exception ex)
         {
@@ -249,6 +277,94 @@ public class RecoveryService(
         await conn.OpenAsync(ct);
         await using var cmd = new NpgsqlCommand("SELECT pg_is_in_recovery();", conn);
         return (bool)(await cmd.ExecuteScalarAsync(ct))!;
+    }
+
+    private string? CheckPreflight(AppConfig config, BackupRecord fullBackup)
+    {
+        string host = config.Host.Trim();
+        if (!(host.ToLowerInvariant() is "localhost" or "127.0.0.1" or "::1") &&
+            !string.Equals(host, Environment.MachineName, StringComparison.OrdinalIgnoreCase))
+        {
+            return $"Host '{host}' is not this machine. PITR only replaces a local data directory.";
+        }
+
+        string? serviceDataDir = _serviceManager.GetServiceDataDirectory();
+        if (serviceDataDir is null)
+        {
+            return $"Cannot read the data directory of service '{_serviceManager.ServiceName}'. Refusing to wipe '{config.PgDataPath}'.";
+        }
+
+        if (!string.Equals(NormalizeFullDirectoryPath(serviceDataDir), NormalizeFullDirectoryPath(config.PgDataPath), StringComparison.OrdinalIgnoreCase))
+        {
+            return $"Service '{_serviceManager.ServiceName}' uses '{serviceDataDir}', not '{config.PgDataPath}'.";
+        }
+
+        // shortcut: tablespaces are refused; extract each <oid>.tar.gz to its location if someone needs them.
+        string tablespaceDir = Path.Combine(config.PgDataPath, "pg_tblspc");
+        bool backupHasTablespaces = Directory.EnumerateFiles(fullBackup.FilePath, "*.tar.gz")
+            .Any(f => Path.GetFileName(f) is not ("base.tar.gz" or "pg_wal.tar.gz"));
+        if (backupHasTablespaces ||
+            (Directory.Exists(tablespaceDir) && Directory.EnumerateFileSystemEntries(tablespaceDir).Any()))
+        {
+            return "Tablespaces are not supported by this wizard. Restore this cluster manually.";
+        }
+
+        return null;
+    }
+
+    private static bool IsPostmasterRunning(string pgDataPath)
+    {
+        string pidFile = Path.Combine(pgDataPath, "postmaster.pid");
+        if (!File.Exists(pidFile))
+        {
+            return false;
+        }
+
+        if (!int.TryParse(File.ReadLines(pidFile).FirstOrDefault(), out int pid))
+        {
+            return true;
+        }
+
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            return process.ProcessName.StartsWith("postgres", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (ArgumentException)
+        {
+            return false; // stale file left by a crash
+        }
+    }
+
+    private void AbortBeforeChanges(string partialCopyDir, bool restartService, Action<string> onLog)
+    {
+        try
+        {
+            if (Directory.Exists(partialCopyDir))
+            {
+                FileSystemHelper.ClearDirectoryContents(partialCopyDir);
+                Directory.Delete(partialCopyDir);
+            }
+        }
+        catch (Exception ex)
+        {
+            onLog($"[WARN] Could not delete partial safety copy '{partialCopyDir}': {ex.Message}");
+        }
+
+        if (!restartService)
+        {
+            return;
+        }
+
+        try
+        {
+            _serviceManager.StartService();
+            onLog($"Service '{_serviceManager.ServiceName}' restarted.");
+        }
+        catch (Exception ex)
+        {
+            onLog($"[ERROR] Could not restart service '{_serviceManager.ServiceName}': {ex.Message}");
+        }
     }
 
     public static string? ValidateRecoveryPaths(string pgDataPath, string backupStorageRoot)

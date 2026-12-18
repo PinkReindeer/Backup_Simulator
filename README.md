@@ -72,3 +72,4 @@ Update the destination path in `archive_command` to match your chosen **Backup R
 - **Simulate Disaster** executes `DROP TABLE IF EXISTS simulated_orders;` against the configured database (with a confirmation dialog).
 - **Execute PITR Recovery** clears and replaces the contents of the configured **PG Data Path** while preserving the root folder and ACLs. A timestamped safety copy (`pre_recovery_data_yyyyMMdd_HHmmss`) is saved under your **Backup Root** before extraction begins.
 - The Recovery Wizard targets the `postgresql-x64-16` Windows service name by default.
+- The Recovery Wizard only works on a local cluster whose service `-D` path matches **PG Data Path**. Clusters with tablespaces are refused.

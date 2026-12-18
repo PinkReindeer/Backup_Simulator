@@ -7,6 +7,7 @@ public interface IWindowsServiceManager
     string ServiceName { get; }
     bool IsCurrentProcessElevated();
     ServiceControllerStatus GetStatus();
+    string? GetServiceDataDirectory();
     void StopService(TimeSpan? timeout = null);
     void StartService(TimeSpan? timeout = null);
 }

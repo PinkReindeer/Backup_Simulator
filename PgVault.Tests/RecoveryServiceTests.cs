@@ -101,7 +101,7 @@ public sealed class RecoveryServiceTests : IDisposable
             ["000000010000000000000001"] = "wal-bytes"
         });
 
-        var svc = new FakeWindowsServiceManager("postgresql-x64-17");
+        var svc = new FakeWindowsServiceManager("postgresql-x64-17") { DataDirectory = pgData };
         var recovery = NewRecovery(svc);
         var config = new AppConfig
         {
@@ -166,7 +166,7 @@ public sealed class RecoveryServiceTests : IDisposable
         Directory.CreateDirectory(fullBackupDir);
         await File.WriteAllTextAsync(Path.Combine(fullBackupDir, "base.tar.gz"), "not-a-valid-gzip");
 
-        var svc = new FakeWindowsServiceManager("postgresql-x64-16");
+        var svc = new FakeWindowsServiceManager("postgresql-x64-16") { DataDirectory = pgData };
         var recovery = NewRecovery(svc);
         var config = new AppConfig
         {
@@ -194,7 +194,7 @@ public sealed class RecoveryServiceTests : IDisposable
             ["PG_VERSION"] = "16\n"
         });
 
-        var svc = new FakeWindowsServiceManager("postgresql-x64-16") { ThrowOnStart = true };
+        var svc = new FakeWindowsServiceManager("postgresql-x64-16") { ThrowOnStart = true, DataDirectory = pgData };
         var recovery = NewRecovery(svc);
         var config = new AppConfig
         {
@@ -252,6 +252,8 @@ public sealed class RecoveryServiceTests : IDisposable
 
         public bool IsCurrentProcessElevated() => Elevated;
         public ServiceControllerStatus GetStatus() => Status;
+        public string? DataDirectory { get; set; }
+        public string? GetServiceDataDirectory() => DataDirectory;
 
         public void StopService(TimeSpan? timeout = null)
         {
@@ -278,7 +280,8 @@ public sealed class RecoveryServiceTests : IDisposable
     private static RecoveryService NewRecovery(IWindowsServiceManager svc) =>
         new(svc, (_, _) => Task.FromResult(false));
 
-    private static FakeWindowsServiceManager Fake(AppConfig config) => new(config.ServiceName);
+    private static FakeWindowsServiceManager Fake(AppConfig config) =>
+        new(config.ServiceName) { DataDirectory = config.PgDataPath };
 
     private (AppConfig Config, BackupRecord Record, string PgData) CreateScenario()
     {
@@ -356,6 +359,73 @@ public sealed class RecoveryServiceTests : IDisposable
         var recovery = new RecoveryService(Fake(config), Probe, authFailure ? TimeSpan.FromMinutes(1) : TimeSpan.Zero);
 
         Assert.False(await recovery.ExecutePitrRecoveryAsync(config, record, null, _ => { }));
+        Assert.True(File.Exists(Path.Combine(pgData, "recovery.signal")));
+    }
+
+    [Theory]
+    [InlineData(@"""C:\PG\16\bin\pg_ctl.exe"" runservice -N ""postgresql-x64-16"" -D ""C:\Program Files\PostgreSQL\16\data"" -w", @"C:\Program Files\PostgreSQL\16\data")]
+    [InlineData(@"C:\pg\bin\pg_ctl.exe runservice -N pg -D D:\data -w", @"D:\data")]
+    [InlineData(@"C:\other.exe --flag", null)]
+    public void ParseDataDirectory_ReadsDashD(string imagePath, string? expected) =>
+        Assert.Equal(expected, WindowsServiceManager.ParseDataDirectory(imagePath));
+
+    [Theory]
+    [InlineData("other-cluster")]
+    [InlineData("remote-host")]
+    [InlineData("tablespace")]
+    public async Task Pitr_RefusesBeforeStoppingService(string problem)
+    {
+        var (config, record, pgData) = CreateScenario();
+        var svc = Fake(config);
+        if (problem == "other-cluster") svc.DataDirectory = Path.Combine(_tempRoot, "pg17");
+        if (problem == "remote-host") config.Host = "db.example.com";
+        if (problem == "tablespace") File.WriteAllText(Path.Combine(record.FilePath, "16385.tar.gz"), "");
+
+        Assert.False(await NewRecovery(svc).ExecutePitrRecoveryAsync(config, record, null, _ => { }));
+
+        Assert.Equal(0, svc.StopCount);
+        Assert.Equal("original", File.ReadAllText(Path.Combine(pgData, "marker.txt")));
+    }
+
+    [Fact]
+    public async Task Pitr_RestartsService_WhenSafetyCopyFails()
+    {
+        var (config, record, pgData) = CreateScenario();
+        string notADirectory = Path.Combine(_tempRoot, "file");
+        File.WriteAllText(notADirectory, "");
+        config.BackupStorageRoot = notADirectory;
+        var svc = Fake(config);
+
+        Assert.False(await NewRecovery(svc).ExecutePitrRecoveryAsync(config, record, null, _ => { }));
+
+        Assert.Equal(1, svc.StartCount);
+        Assert.Equal("original", File.ReadAllText(Path.Combine(pgData, "marker.txt")));
+    }
+
+    [Theory]
+    [InlineData("not-a-pid", false)]  // unreadable: assume a server is running
+    [InlineData("2000000000", true)]  // stale file left by a crash
+    public async Task Pitr_ChecksPostmasterPid(string pidFileContent, bool expected)
+    {
+        var (config, record, pgData) = CreateScenario();
+        File.WriteAllText(Path.Combine(pgData, "postmaster.pid"), pidFileContent);
+
+        Assert.Equal(expected, await NewRecovery(Fake(config)).ExecutePitrRecoveryAsync(config, record, null, _ => { }));
+    }
+
+    [Fact]
+    public async Task Pitr_DoesNotRollBack_WhileAServerStillRunsOnTheDirectory()
+    {
+        var (config, record, pgData) = CreateScenario();
+        CreateTarGz(Path.Combine(record.FilePath, "base.tar.gz"), new Dictionary<string, string>
+        {
+            ["PG_VERSION"] = "16\n",
+            ["postmaster.pid"] = "not-a-pid"
+        });
+        var svc = Fake(config);
+        svc.StatusAfterStart = ServiceControllerStatus.Stopped;
+
+        Assert.False(await NewRecovery(svc).ExecutePitrRecoveryAsync(config, record, null, _ => { }));
         Assert.True(File.Exists(Path.Combine(pgData, "recovery.signal")));
     }
 }

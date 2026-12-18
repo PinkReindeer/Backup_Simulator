@@ -1,5 +1,7 @@
 using System.Security.Principal;
 using System.ServiceProcess;
+using System.Text.RegularExpressions;
+using Microsoft.Win32;
 
 namespace PgVault.Core.Services;
 
@@ -24,6 +26,18 @@ public class WindowsServiceManager(string serviceName = "postgresql-x64-16") : I
     {
         using var sc = new ServiceController(ServiceName);
         return sc.Status;
+    }
+
+    public string? GetServiceDataDirectory()
+    {
+        using var key = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{ServiceName}");
+        return ParseDataDirectory(key?.GetValue("ImagePath") as string);
+    }
+
+    public static string? ParseDataDirectory(string? imagePath)
+    {
+        var m = Regex.Match(imagePath ?? string.Empty, @"\s-D\s+(?:""([^""]+)""|(\S+))");
+        return m.Success ? (m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value) : null;
     }
 
     public void StopService(TimeSpan? timeout = null)
