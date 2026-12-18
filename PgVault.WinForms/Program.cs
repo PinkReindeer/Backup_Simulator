@@ -3,9 +3,9 @@ namespace PgVault.WinForms;
 internal static class Program
 {
     [STAThread]
-    static void Main()
+    static void Main(string[] args)
     {
         ApplicationConfiguration.Initialize();
-        Application.Run(new Forms.MainForm());
+        Application.Run(new Forms.MainForm(args.FirstOrDefault()));
     }
 }

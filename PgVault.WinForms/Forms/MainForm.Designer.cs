@@ -513,6 +513,7 @@ partial class MainForm
             IconKind = UiIconKind.Eye,
             Margin = new Padding(0),
             Name = "btnTogglePassword",
+            AccessibleName = "Show or hide password",
             NormalBackColor = UiPalette.SubtleCardBg,
             HoverBackColor = UiPalette.NeutralBadgeBg,
             BorderColor = UiPalette.InputBorder,
@@ -1407,6 +1408,7 @@ partial class MainForm
         IconKind = UiIconKind.Folder,
         Margin = new Padding(4, 2, 0, 2),
         Name = name,
+        AccessibleName = "Browse for folder",
         NormalBackColor = UiPalette.SubtleCardBg,
         NormalForeColor = UiPalette.TextSecondary
     };

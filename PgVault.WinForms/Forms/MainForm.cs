@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
+using System.Text.Json;
 using PgVault.Core.Helpers;
 using PgVault.Core.Models;
 using PgVault.Core.Services;
@@ -21,11 +22,35 @@ public partial class MainForm : Form
     private string _detectedPgLabel = "PostgreSQL 16";
     private bool _isBusy;
 
-    public MainForm()
+    public MainForm(string? relaunchState = null)
     {
         InitializeComponent();
         WireEventHandlers();
         InitializeStaticState();
+        if (relaunchState is not null)
+        {
+            ApplyRelaunchState(relaunchState);
+        }
+    }
+
+    private void ApplyRelaunchState(string state)
+    {
+        try
+        {
+            var c = JsonSerializer.Deserialize<AppConfig>(Convert.FromBase64String(state))!;
+            txtHost.Text = c.Host;
+            numPort.Value = c.Port;
+            txtUser.Text = c.Username;
+            txtDatabase.Text = c.Database;
+            txtPgBinPath.Text = c.PgBinPath;
+            txtPgDataPath.Text = c.PgDataPath;
+            txtBackupRoot.Text = c.BackupStorageRoot;
+            txtServiceName.Text = c.ServiceName;
+        }
+        catch (Exception ex) when (ex is FormatException or JsonException or ArgumentException)
+        {
+            AppendLog($"[WARN] Could not restore settings from the previous window: {ex.Message}");
+        }
     }
 
     public void AppendLog(string message)
@@ -537,7 +562,7 @@ public partial class MainForm : Form
             string[] verParts = status.ServerVersion.Split(' ', StringSplitOptions.RemoveEmptyEntries);
             if (verParts.Length >= 2)
             {
-                _detectedPgLabel = $"{verParts[0]} {verParts[1]}";
+                _detectedPgLabel = $"{verParts[0]} {verParts[1].TrimEnd(',')}";
                 UpdateFooterDatabaseLabel();
             }
 
@@ -883,6 +908,9 @@ public partial class MainForm : Form
                 Verb = "runas"
             };
 
+            var config = BuildAppConfig();
+            config.Password = string.Empty; // a command line is visible to other processes
+            psi.Arguments = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(config));
             Process.Start(psi);
             Close();
         }
