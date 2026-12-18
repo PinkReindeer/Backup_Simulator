@@ -15,7 +15,7 @@ public class BackupService(
     private readonly Func<string, CancellationToken, Task<string>> _triggerWalSwitch =
         triggerWalSwitch ?? WalArchiveService.TriggerWalSwitchAsync;
 
-    private readonly TimeSpan _walArchiveWaitTimeout = walArchiveWaitTimeout ?? TimeSpan.FromMilliseconds(2500);
+    private readonly TimeSpan _walArchiveWaitTimeout = walArchiveWaitTimeout ?? TimeSpan.FromSeconds(15);
     private readonly TimeSpan _walArchivePollInterval = walArchivePollInterval ?? TimeSpan.FromMilliseconds(200);
 
     public async Task<BackupRecord?> RunPhysicalFullBackupAsync(
@@ -44,28 +44,36 @@ public class BackupService(
             FileSystemHelper.EnsureBackupDirectories(config.BackupStorageRoot);
             onLog($"Starting Physical Full Backup [{record.Id}] -> '{outputDir}'");
 
-            bool success = await _runBaseBackup(config, outputDir, onLog, ct);
-            if (!success)
+            if (!await _runBaseBackup(config, outputDir, onLog, ct))
             {
                 CleanupPartialDirectory(outputDir, outputDirPreExisted, onLog);
                 onLog($"[ERROR] Physical Full Backup [{record.Id}] failed. Metadata record was NOT saved.");
                 return null;
             }
-
-            record.FilePath = outputDir;
-            record.SizeBytes = FileSystemHelper.GetDirectorySizeBytes(outputDir);
-            record.TableRowCountSnapshot = rowSnapshot;
-            record.Notes = "pg_basebackup (-F tar -z -X fetch)";
-
-            metadata.SaveRecord(record);
-            onLog($"Physical Full Backup [{record.Id}] completed ({FileSystemHelper.FormatBytes(record.SizeBytes)}).");
-            return record;
         }
         catch
         {
             CleanupPartialDirectory(outputDir, outputDirPreExisted, onLog);
             throw;
         }
+
+        // pg_basebackup succeeded: from here the backup is kept even if bookkeeping fails.
+        try
+        {
+            record.FilePath = outputDir;
+            record.SizeBytes = FileSystemHelper.GetDirectorySizeBytes(outputDir);
+            record.TableRowCountSnapshot = rowSnapshot;
+            record.Notes = "pg_basebackup (-F tar -z -X fetch)";
+            metadata.SaveRecord(record);
+        }
+        catch (Exception ex)
+        {
+            onLog($"[ERROR] The backup is complete at '{outputDir}' but its metadata could not be saved: {ex.Message}");
+            throw;
+        }
+
+        onLog($"Physical Full Backup [{record.Id}] completed ({FileSystemHelper.FormatBytes(record.SizeBytes)}).");
+        return record;
     }
 
     public async Task<BackupRecord> RunIncrementalWalBackupAsync(
@@ -105,9 +113,9 @@ public class BackupService(
 
         if (archivedSize == 0)
         {
-            onLog($"[WARN] WAL switched to segment '{walSegment}', but archived file was not found in '{config.WalArchiveRoot}' (Size = 0 B; expected if archive_mode = off).");
+            onLog($"[WARN] WAL switched to segment '{walSegment}', but archived file was not found in '{config.WalArchiveRoot}' (Size = 0 B; archive_mode may be off, or the archiver is slow).");
             record.FilePath = config.WalArchiveRoot;
-            record.Notes = "pg_switch_wal() (WAL file not archived; archive_mode may be off)";
+            record.Notes = "pg_switch_wal() (WAL file not archived; archive_mode off or archiver slow)";
         }
         else
         {

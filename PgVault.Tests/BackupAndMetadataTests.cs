@@ -40,7 +40,8 @@ public sealed class BackupAndMetadataTests : IDisposable
                 "-z",
                 "-P",
                 "-v",
-                "-X", "fetch"
+                "-X", "fetch",
+                "-w"
             ],
             args);
     }
@@ -194,5 +195,26 @@ public sealed class BackupAndMetadataTests : IDisposable
         Assert.Equal(walName, record.WalSegmentName);
         Assert.Equal(0, record.SizeBytes);
         Assert.Equal(config.WalArchiveRoot, record.FilePath);
+    }
+
+    [Fact]
+    public async Task FullBackup_IsKept_WhenMetadataCannotBeSaved()
+    {
+        var config = new AppConfig { PgBinPath = _tempRoot, BackupStorageRoot = _tempRoot };
+        var metadata = new JsonMetadataService(_tempRoot);
+        File.WriteAllText(metadata.MetadataFilePath, "{ not json");
+        string? outputDir = null;
+        var service = new BackupService(runBaseBackup: (_, dir, _, _) =>
+        {
+            outputDir = dir;
+            Directory.CreateDirectory(dir);
+            File.WriteAllBytes(Path.Combine(dir, "base.tar.gz"), new byte[16]);
+            return Task.FromResult(true);
+        });
+
+        await Assert.ThrowsAnyAsync<System.Text.Json.JsonException>(
+            () => service.RunPhysicalFullBackupAsync(config, metadata, 0, _ => { }));
+
+        Assert.True(File.Exists(Path.Combine(outputDir!, "base.tar.gz")));
     }
 }

@@ -22,7 +22,8 @@ public class PostgresCliService(string pgBinPath)
             "-z",
             "-P",
             "-v",
-            "-X", "fetch"
+            "-X", "fetch",
+            "-w" // never prompt: the process has no visible console
         ];
     }
 
