@@ -33,6 +33,8 @@ public class RecoveryService(
 
     public bool StayOnBackupTimeline { get; init; }
 
+    public uint? TargetTimeline { get; init; }
+
     public bool CompletionUnconfirmed { get; private set; }
 
     public async Task<bool> ExecutePitrRecoveryAsync(
@@ -179,7 +181,8 @@ public class RecoveryService(
                 existingLines,
                 config.WalArchiveRoot,
                 recoveryTargetTime,
-                StayOnBackupTimeline);
+                StayOnBackupTimeline,
+                ResolveTargetTimeline(baseTarGz, config.WalArchiveRoot, TargetTimeline, StayOnBackupTimeline, onLog));
 
             onLog($"Writing PITR recovery settings to '{autoConfPath}'...");
             await File.WriteAllTextAsync(autoConfPath, updatedAutoConf, Utf8NoBom, ct);
@@ -197,14 +200,14 @@ public class RecoveryService(
         catch (Exception ex)
         {
             onLog($"[ERROR] PITR recovery failed: {ex.Message}");
-            Rollback(config.PgDataPath, preRecoveryBackupDir, onLog);
+            Rollback(config.PgDataPath, preRecoveryBackupDir, wasRunning, onLog);
             return false;
         }
 
-        return await WaitForRecoveryAsync(config, preRecoveryBackupDir, onLog, ct);
+        return await WaitForRecoveryAsync(config, preRecoveryBackupDir, wasRunning, onLog, ct);
     }
 
-    private void Rollback(string pgDataPath, string preRecoveryBackupDir, Action<string> onLog)
+    private void Rollback(string pgDataPath, string preRecoveryBackupDir, bool restartService, Action<string> onLog)
     {
         try
         {
@@ -226,18 +229,38 @@ public class RecoveryService(
             onLog($"Rolling back '{pgDataPath}' from '{preRecoveryBackupDir}'...");
             FileSystemHelper.ClearDirectoryContents(pgDataPath);
             FileSystemHelper.CopyDirectory(preRecoveryBackupDir, pgDataPath);
-            onLog("Rollback completed. Original data directory contents restored; service left stopped for safety.");
         }
         catch (Exception ex)
         {
             onLog($"[CRITICAL] Automatic rollback failed: {ex.Message}");
             onLog($"[CRITICAL] Manual recovery required: copy contents of '{preRecoveryBackupDir}' back into '{pgDataPath}' before starting '{_serviceManager.ServiceName}'.");
+            return;
+        }
+
+        if (!restartService)
+        {
+            onLog("Rollback completed. Original data directory contents restored; service was not running beforehand and remains stopped.");
+            return;
+        }
+
+        try
+        {
+            _serviceManager.StartService();
+            onLog($"Rollback completed. Original data directory contents restored and service '{_serviceManager.ServiceName}' restarted.");
+        }
+        catch (Exception) when (_serviceManager.GetStatus() == ServiceControllerStatus.StartPending)
+        {
+            onLog($"Rollback completed. Original data directory contents restored; service '{_serviceManager.ServiceName}' is starting.");
+        }
+        catch (Exception ex)
+        {
+            onLog($"[ERROR] Rollback restored the original data directory, but could not restart service '{_serviceManager.ServiceName}': {ex.Message}");
         }
     }
 
     // "Running" is not "done": with hot_standby the service is up while WAL is still replaying.
     private async Task<bool> WaitForRecoveryAsync(
-        AppConfig config, string preRecoveryBackupDir, Action<string> onLog, CancellationToken ct)
+        AppConfig config, string preRecoveryBackupDir, bool wasRunning, Action<string> onLog, CancellationToken ct)
     {
         onLog("Waiting for PostgreSQL to finish replaying WAL...");
         var deadline = DateTime.UtcNow + _recoveryWaitTimeout;
@@ -252,7 +275,7 @@ public class RecoveryService(
             if (status == ServiceControllerStatus.Stopped && !outsideService)
             {
                 onLog("[ERROR] PostgreSQL stopped during recovery (target not reached or WAL missing). Check the PostgreSQL log.");
-                Rollback(config.PgDataPath, preRecoveryBackupDir, onLog);
+                Rollback(config.PgDataPath, preRecoveryBackupDir, wasRunning, onLog);
                 return false;
             }
 
@@ -479,7 +502,8 @@ public class RecoveryService(
         IEnumerable<string>? existingLines,
         string walArchivePath,
         DateTime? recoveryTargetTime,
-        bool stayOnBackupTimeline = false)
+        bool stayOnBackupTimeline = false,
+        uint? targetTimeline = null)
     {
         var outputLines = new List<string>();
 
@@ -520,10 +544,223 @@ public class RecoveryService(
         }
 
         // "current" = the base backup's timeline, needed to redo a recovery past an earlier one.
-        outputLines.Add($"recovery_target_timeline = '{(stayOnBackupTimeline ? "current" : "latest")}'");
+        string timelineValue = targetTimeline.HasValue
+            ? targetTimeline.Value.ToString(CultureInfo.InvariantCulture)
+            : (stayOnBackupTimeline ? "current" : "latest");
+        outputLines.Add($"recovery_target_timeline = '{timelineValue}'");
         outputLines.Add("recovery_target_action = 'promote'");
 
         return string.Join(Environment.NewLine, outputLines) + Environment.NewLine;
+    }
+
+    public static uint? TryParseTimelineFromWalSegment(string? walSegmentName)
+    {
+        if (string.IsNullOrWhiteSpace(walSegmentName))
+        {
+            return null;
+        }
+
+        string trimmed = walSegmentName.Trim();
+        if (trimmed.Length != 24 || !WalFileName.IsMatch(trimmed.ToUpperInvariant()))
+        {
+            return null;
+        }
+
+        return uint.TryParse(trimmed.AsSpan(0, 8), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint timeline) && timeline > 0
+            ? timeline
+            : null;
+    }
+
+    private static uint? ResolveTargetTimeline(
+        string baseTarGzPath,
+        string walArchiveRoot,
+        uint? explicitTargetTimeline,
+        bool stayOnBackupTimeline,
+        Action<string> onLog)
+    {
+        if (explicitTargetTimeline.HasValue)
+        {
+            return explicitTargetTimeline.Value;
+        }
+
+        if (stayOnBackupTimeline || string.IsNullOrWhiteSpace(walArchiveRoot) || !Directory.Exists(walArchiveRoot))
+        {
+            return null;
+        }
+
+        var backupLabel = TryReadBackupLabel(baseTarGzPath);
+        if (backupLabel is null)
+        {
+            return null;
+        }
+
+        uint? latestHistoryTimeline = FindLatestHistoryTimeline(walArchiveRoot);
+        if (!latestHistoryTimeline.HasValue || latestHistoryTimeline.Value <= backupLabel.Value.Timeline)
+        {
+            return null;
+        }
+
+        if (!IsTimelineReachableFromBackup(
+            walArchiveRoot,
+            backupLabel.Value.Timeline,
+            backupLabel.Value.StartLsn,
+            latestHistoryTimeline.Value))
+        {
+            onLog($"[WARN] Timeline {latestHistoryTimeline.Value} in '{walArchiveRoot}' is not reachable from this backup (timeline {backupLabel.Value.Timeline}); using backup timeline {backupLabel.Value.Timeline} instead of 'latest'.");
+            return backupLabel.Value.Timeline;
+        }
+
+        return null;
+    }
+
+    private static (uint Timeline, ulong StartLsn)? TryReadBackupLabel(string baseTarGzPath)
+    {
+        try
+        {
+            using var fileStream = new FileStream(baseTarGzPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using var gzipStream = new System.IO.Compression.GZipStream(fileStream, System.IO.Compression.CompressionMode.Decompress);
+            using var tarReader = new System.Formats.Tar.TarReader(gzipStream);
+
+            while (tarReader.GetNextEntry() is { } entry)
+            {
+                string normalizedName = entry.Name.TrimStart('.', '/');
+                if (!string.Equals(normalizedName, "backup_label", StringComparison.OrdinalIgnoreCase) ||
+                    entry.DataStream is null)
+                {
+                    continue;
+                }
+
+                using var reader = new StreamReader(entry.DataStream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                string content = reader.ReadToEnd();
+                return ParseBackupLabel(content);
+            }
+        }
+        catch
+        {
+            // Ignore unreadable/synthetic archives and fall back to configured timeline mode.
+        }
+
+        return null;
+    }
+
+    private static (uint Timeline, ulong StartLsn)? ParseBackupLabel(string content)
+    {
+        uint? timeline = null;
+        ulong? startLsn = null;
+
+        foreach (string rawLine in content.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            string line = rawLine.Trim();
+            if (line.StartsWith("START TIMELINE:", StringComparison.OrdinalIgnoreCase))
+            {
+                if (uint.TryParse(line["START TIMELINE:".Length..].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint parsed))
+                {
+                    timeline = parsed;
+                }
+            }
+            else if (line.StartsWith("START WAL LOCATION:", StringComparison.OrdinalIgnoreCase))
+            {
+                string rest = line["START WAL LOCATION:".Length..].Trim();
+                int spaceIdx = rest.IndexOf(' ');
+                string lsnPart = spaceIdx >= 0 ? rest[..spaceIdx] : rest;
+                startLsn = TryParseLsn(lsnPart);
+
+                if (!timeline.HasValue)
+                {
+                    int fileIdx = rest.IndexOf("(file ", StringComparison.OrdinalIgnoreCase);
+                    if (fileIdx >= 0)
+                    {
+                        string filePart = rest[(fileIdx + "(file ".Length)..].TrimEnd(')');
+                        timeline = TryParseTimelineFromWalSegment(filePart);
+                    }
+                }
+            }
+        }
+
+        return timeline.HasValue && startLsn.HasValue
+            ? (timeline.Value, startLsn.Value)
+            : null;
+    }
+
+    private static uint? FindLatestHistoryTimeline(string walArchiveRoot)
+    {
+        uint? latest = null;
+        foreach (string file in Directory.EnumerateFiles(walArchiveRoot, "*.history", SearchOption.TopDirectoryOnly))
+        {
+            string name = Path.GetFileNameWithoutExtension(file);
+            if (name.Length == 8 &&
+                uint.TryParse(name, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint tli) &&
+                (!latest.HasValue || tli > latest.Value))
+            {
+                latest = tli;
+            }
+        }
+
+        return latest;
+    }
+
+    private static bool IsTimelineReachableFromBackup(
+        string walArchiveRoot,
+        uint backupTimeline,
+        ulong backupStartLsn,
+        uint targetTimeline)
+    {
+        if (targetTimeline == backupTimeline)
+        {
+            return true;
+        }
+
+        string historyPath = Path.Combine(walArchiveRoot, $"{targetTimeline:X8}.history");
+        if (!File.Exists(historyPath))
+        {
+            return false;
+        }
+
+        foreach (string rawLine in File.ReadLines(historyPath))
+        {
+            string line = rawLine.Trim();
+            if (string.IsNullOrEmpty(line) || line.StartsWith('#'))
+            {
+                continue;
+            }
+
+            string[] parts = line.Split('\t', StringSplitOptions.TrimEntries);
+            if (parts.Length < 2 ||
+                !uint.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out uint parentTimeline))
+            {
+                continue;
+            }
+
+            ulong? switchLsn = TryParseLsn(parts[1]);
+            if (parentTimeline == backupTimeline && switchLsn.HasValue)
+            {
+                return backupStartLsn <= switchLsn.Value;
+            }
+        }
+
+        return false;
+    }
+
+    private static ulong? TryParseLsn(string? lsnText)
+    {
+        if (string.IsNullOrWhiteSpace(lsnText))
+        {
+            return null;
+        }
+
+        string[] parts = lsnText.Trim().Split('/');
+        if (parts.Length != 2)
+        {
+            return null;
+        }
+
+        if (!uint.TryParse(parts[0], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint high) ||
+            !uint.TryParse(parts[1], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint low))
+        {
+            return null;
+        }
+
+        return ((ulong)high << 32) | low;
     }
 
     private static string NormalizeFullDirectoryPath(string path)

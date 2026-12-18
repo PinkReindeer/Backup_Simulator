@@ -183,7 +183,8 @@ public sealed class RecoveryServiceTests : IDisposable
 
         Assert.False(ok);
         Assert.Equal("keep-me", await File.ReadAllTextAsync(Path.Combine(pgData, "marker.txt")));
-        Assert.Equal(0, svc.StartCount);
+        Assert.Equal(1, svc.StartCount);
+        Assert.Equal(ServiceControllerStatus.Running, svc.Status);
     }
 
     [Fact]
@@ -210,7 +211,7 @@ public sealed class RecoveryServiceTests : IDisposable
         bool ok = await recovery.ExecutePitrRecoveryAsync(config, record, null, _ => { });
 
         Assert.False(ok);
-        Assert.Equal(1, svc.StartCount);
+        Assert.Equal(2, svc.StartCount);
         Assert.True(svc.StopCount >= 2);
         Assert.Equal("pre-pitr-state", await File.ReadAllTextAsync(Path.Combine(pgData, "marker.txt")));
         Assert.False(File.Exists(Path.Combine(pgData, "recovery.signal")));
@@ -558,5 +559,120 @@ public sealed class RecoveryServiceTests : IDisposable
 
         Assert.Contains($"recovery_target_timeline = '{expected}'", result);
         Assert.DoesNotContain("'7'", result);
+    }
+
+    [Fact]
+    public async Task Pitr_RestartsServiceOnRollback_WhenServerStopsDuringReplay()
+    {
+        var (config, record, pgData) = CreateScenario();
+        var svc = Fake(config);
+        int starts = 0;
+        var restartingSvc = new CallbackServiceManager(
+            svc,
+            onStart: () =>
+            {
+                starts++;
+                // First StartService (PITR) stops immediately during replay; second (rollback) stays running.
+                svc.Status = starts == 1 ? ServiceControllerStatus.Stopped : ServiceControllerStatus.Running;
+            });
+
+        Assert.False(await NewRecovery(restartingSvc).ExecutePitrRecoveryAsync(config, record, null, _ => { }));
+
+        Assert.Equal(2, starts);
+        Assert.Equal(ServiceControllerStatus.Running, svc.Status);
+        Assert.Equal("original", File.ReadAllText(Path.Combine(pgData, "marker.txt")));
+    }
+
+    [Fact]
+    public async Task Pitr_LeavesServiceStoppedOnRollback_WhenServiceWasStoppedBeforehand()
+    {
+        var (config, record, pgData) = CreateScenario();
+        var svc = Fake(config);
+        svc.Status = ServiceControllerStatus.Stopped;
+        svc.StatusAfterStart = ServiceControllerStatus.Stopped;
+
+        Assert.False(await NewRecovery(svc).ExecutePitrRecoveryAsync(config, record, null, _ => { }));
+
+        Assert.Equal(1, svc.StartCount);
+        Assert.Equal(ServiceControllerStatus.Stopped, svc.Status);
+        Assert.Equal("original", File.ReadAllText(Path.Combine(pgData, "marker.txt")));
+    }
+
+    [Fact]
+    public async Task Pitr_UsesTargetTimeline_WhenConfigured()
+    {
+        var (config, record, pgData) = CreateScenario();
+        var recovery = new RecoveryService(Fake(config), (_, _) => Task.FromResult(false))
+        {
+            StayOnBackupTimeline = true,
+            TargetTimeline = 2
+        };
+
+        Assert.True(await recovery.ExecutePitrRecoveryAsync(config, record, null, _ => { }));
+
+        string autoConf = await File.ReadAllTextAsync(Path.Combine(pgData, "postgresql.auto.conf"));
+        Assert.Contains("recovery_target_timeline = '2'", autoConf);
+    }
+
+    [Fact]
+    public async Task Pitr_FallsBackToBackupTimeline_WhenLatestInHistoryIsUnreachableFromFullBackup()
+    {
+        var (config, record, pgData) = CreateScenario();
+        CreateTarGz(Path.Combine(record.FilePath, "base.tar.gz"), new Dictionary<string, string>
+        {
+            ["PG_VERSION"] = "16\n",
+            ["backup_label"] = "START WAL LOCATION: 0/4000028 (file 000000010000000000000004)\nSTART TIMELINE: 1\n"
+        });
+        Directory.CreateDirectory(config.WalArchiveRoot);
+        await File.WriteAllTextAsync(
+            Path.Combine(config.WalArchiveRoot, "00000002.history"),
+            "1\t0/20000A0\tno recovery target specified\n");
+
+        var log = new List<string>();
+        Assert.True(await NewRecovery(Fake(config)).ExecutePitrRecoveryAsync(config, record, null, log.Add));
+
+        string autoConf = await File.ReadAllTextAsync(Path.Combine(pgData, "postgresql.auto.conf"));
+        Assert.Contains("recovery_target_timeline = '1'", autoConf);
+        Assert.Contains(log, m => m.Contains("not reachable from this backup"));
+    }
+
+    [Fact]
+    public async Task Pitr_KeepsLatestTimeline_WhenHistoryIsReachableFromFullBackup()
+    {
+        var (config, record, pgData) = CreateScenario();
+        CreateTarGz(Path.Combine(record.FilePath, "base.tar.gz"), new Dictionary<string, string>
+        {
+            ["PG_VERSION"] = "16\n",
+            ["backup_label"] = "START WAL LOCATION: 0/2000028 (file 000000010000000000000002)\nSTART TIMELINE: 1\n"
+        });
+        Directory.CreateDirectory(config.WalArchiveRoot);
+        await File.WriteAllTextAsync(
+            Path.Combine(config.WalArchiveRoot, "00000002.history"),
+            "1\t0/40000A0\tno recovery target specified\n");
+
+        Assert.True(await NewRecovery(Fake(config)).ExecutePitrRecoveryAsync(config, record, null, _ => { }));
+
+        string autoConf = await File.ReadAllTextAsync(Path.Combine(pgData, "postgresql.auto.conf"));
+        Assert.Contains("recovery_target_timeline = 'latest'", autoConf);
+    }
+
+    [Theory]
+    [InlineData("000000010000000000000005", 1u)]
+    [InlineData("00000002000000000000000A", 2u)]
+    [InlineData("0000000A00000001000000FF", 10u)]
+    [InlineData("", null)]
+    [InlineData("000000000000000000000001", null)]
+    [InlineData("00000002.history", null)]
+    public void TryParseTimelineFromWalSegment_ParsesValidAndRejectsInvalid(string segment, uint? expected) =>
+        Assert.Equal(expected, RecoveryService.TryParseTimelineFromWalSegment(segment));
+
+    private sealed class CallbackServiceManager(FakeWindowsServiceManager inner, Action onStart) : IWindowsServiceManager
+    {
+        public string ServiceName => inner.ServiceName;
+        public bool IsCurrentProcessElevated() => inner.IsCurrentProcessElevated();
+        public ServiceControllerStatus GetStatus() => inner.GetStatus();
+        public string? GetServiceDataDirectory() => inner.GetServiceDataDirectory();
+        public void StopService(TimeSpan? timeout = null) => inner.StopService(timeout);
+        public void StartService(TimeSpan? timeout = null) => onStart();
     }
 }

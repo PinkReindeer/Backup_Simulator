@@ -142,6 +142,7 @@ public partial class MainForm : Form
         cmbIncrementalWal.Items.Clear();
         cmbIncrementalWal.Items.Add(new BackupComboItem(null, IncrementalSentinelText));
         cmbIncrementalWal.SelectedIndex = 0;
+        UpdateTimelineCheckboxState();
         SelectSection(0);
         UpdateElevationStatus();
         UpdateFooterDatabaseLabel();
@@ -217,6 +218,7 @@ public partial class MainForm : Form
         btnRefreshHistory.Click += (_, _) => RefreshHistoryAndWizardDropdowns(createRootIfMissing: false);
 
         cmbIncrementalWal.SelectedIndexChanged += CmbIncrementalWal_SelectedIndexChanged;
+        dtpRecoveryTargetTime.ValueChanged += (_, _) => UpdateTimelineCheckboxState();
         btnRelaunchAdmin.Click += BtnRelaunchAdmin_Click;
         btnExecutePitr.Click += BtnExecutePitr_Click;
 
@@ -385,6 +387,8 @@ public partial class MainForm : Form
             cmbIncrementalWal.EndUpdate();
             cmbIncrementalWal.SelectedIndexChanged += CmbIncrementalWal_SelectedIndexChanged;
         }
+
+        UpdateTimelineCheckboxState();
     }
 
     private static bool TrySelectItemById(ComboBox combo, string? targetId)
@@ -899,6 +903,30 @@ public partial class MainForm : Form
         {
             dtpRecoveryTargetTime.Checked = false;
         }
+
+        UpdateTimelineCheckboxState();
+    }
+
+    private (BackupRecord? Record, uint? Timeline) GetSelectedIncrementalTarget()
+    {
+        if (!dtpRecoveryTargetTime.Checked ||
+            cmbIncrementalWal.SelectedItem is not BackupComboItem item ||
+            item.Record is null)
+        {
+            return (null, null);
+        }
+
+        return (item.Record, RecoveryService.TryParseTimelineFromWalSegment(item.Record.WalSegmentName));
+    }
+
+    private void UpdateTimelineCheckboxState()
+    {
+        if (chkStayOnBackupTimeline.IsDisposed)
+        {
+            return;
+        }
+
+        chkStayOnBackupTimeline.Enabled = !GetSelectedIncrementalTarget().Timeline.HasValue;
     }
 
     private void BtnRelaunchAdmin_Click(object? sender, EventArgs e)
@@ -973,6 +1001,10 @@ public partial class MainForm : Form
         string targetSummary = targetTime.HasValue
             ? targetTime.Value.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
             : "Latest available WAL";
+        var (incrementalRecord, incrementalTimeline) = GetSelectedIncrementalTarget();
+        string timelineSummary = incrementalTimeline.HasValue
+            ? $"{incrementalTimeline.Value} (from incremental WAL '{incrementalRecord!.WalSegmentName}')"
+            : (chkStayOnBackupTimeline.Checked ? "backup's own" : "latest reachable");
 
         SetBusyState(true, "Checking WAL archiving...");
         string? walWarning = await GetWalArchivingWarningAsync(config);
@@ -983,7 +1015,7 @@ public partial class MainForm : Form
             $"Execute Physical PITR Recovery?\n\n" +
             $"Base Full Backup: [{fullItem.Record.Id}] {fullItem.Record.FilePath}\n" +
             $"Target Time: {targetSummary}\n" +
-            $"Timeline: {(chkStayOnBackupTimeline.Checked ? "backup's own" : "latest")}\n" +
+            $"Timeline: {timelineSummary}\n" +
             $"Service: {config.ServiceName}\n" +
             $"Data Directory: {config.PgDataPath}\n\n" +
             $"A safety copy of the current data directory will be saved before extraction." +
@@ -1004,7 +1036,8 @@ public partial class MainForm : Form
             var serviceManager = new WindowsServiceManager(config.ServiceName);
             var recoveryService = new RecoveryService(serviceManager)
             {
-                StayOnBackupTimeline = chkStayOnBackupTimeline.Checked
+                StayOnBackupTimeline = chkStayOnBackupTimeline.Checked,
+                TargetTimeline = incrementalTimeline
             };
 
             bool success = await Task.Run(
